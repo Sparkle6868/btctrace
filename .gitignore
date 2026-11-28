@@ -1,0 +1,28 @@
+config.yaml
+*.db
+*.db-wal
+*.db-shm
+run.log
+.venv/
+__pycache__/
+*.pyc
+
+# 环境变量文件
+.env
+*.env
+.btctrace.env
+
+# 锁文件
+*.lock
+
+# 模拟数据库
+btctrace_sim.db
+
+# 编辑器与系统文件
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

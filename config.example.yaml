@@ -1,0 +1,94 @@
+# BTCTrace 配置文件（示例模板，请复制为 config.yaml 使用）
+# 仅支持两层结构（section: key: value）；若已安装 PyYAML 则自动使用完整 YAML 解析。
+
+source:
+  # 1) Binance（基准主所：现货 1m CVD + U本位/币本位强平与 OI + 多空比）
+  fstream_ws_url: "wss://fstream.binance.com/market/stream?streams=btcusdt@forceOrder/btcusdc@forceOrder/btcusdt@kline_1m/btcusdc@kline_1m"
+  dstream_ws_url: "wss://dstream.binance.com/market/stream?streams=btcusd_perp@forceOrder/btcusd_perp@kline_1m"
+  spot_ws_url: "wss://stream.binance.com:443/ws/btcusdt@kline_1m"
+  fapi_rest_url: "https://fapi.binance.com"
+  dapi_rest_url: "https://dapi.binance.com"
+  spot_rest_url: "https://api.binance.com"
+  # 2) Bybit（全量 BTCUSDT/BTCUSD 强平流 + 双本位 OI/费率）
+  bybit_enabled: true
+  bybit_linear_ws_url: "wss://stream.bybit.com/v5/public/linear"
+  bybit_inverse_ws_url: "wss://stream.bybit.com/v5/public/inverse"
+  bybit_rest_url: "https://api.bybit.com"
+  # 3) OKX（BTC-USDT-SWAP/BTC-USD-SWAP 强平流 + 双本位 OI/费率，走 443 端口）
+  okx_enabled: true
+  okx_ws_url: "wss://ws.okx.com:443/ws/v5/public"
+  okx_rest_url: "https://www.okx.com"
+  # 4) Coinbase（BTC-USD 美元现货价格，计算 Coinbase 溢价率）
+  coinbase_enabled: true
+  coinbase_rest_url: "https://api.exchange.coinbase.com"
+  poll_interval_seconds: 60         # 实时多所 OI / 基差 / 费率 / CB溢价 轮询间隔（秒）
+  ls_poll_interval_seconds: 300     # 大户/散户多空比轮询间隔（秒）
+  request_timeout: 6.0
+  backoff_seconds: 300.0            # 触发 429/418 时的 1 级熔断初始冷却（逐级 300->900->1800s）
+
+safety:
+  # 防 IP 被 Ban 安全网（多代理/多工具并行保护）
+  binance_fapi_max_rpm: 24          # 本地硬限每分钟最多请求数（币安限额 2400 权重，此处极度保守）
+  binance_dapi_max_rpm: 18
+  binance_spot_max_rpm: 12
+  bybit_max_rpm: 20
+  okx_max_rpm: 20
+  coinbase_max_rpm: 12
+  binance_weight_soft_limit: 1400   # 币安 1m 已用权重达 1400 主动刹车 90s（满额 2400）
+  binance_weight_hard_limit: 1800   # 达 1800 主动熔断 180s
+  min_request_gap_seconds: 0.25     # 同域名最小请求间隔（+随机抖动）
+  ws_max_reconnects_10m: 8          # 10 分钟内同一条 WS 重连超 8 次自动冷却 120s
+  ws_storm_cooldown_seconds: 120
+  enable_singleton_lock: true       # 单实例文件锁，防止误开多个 btctrace 叠加请求
+
+detection:
+  window_seconds: 60                # 滑动视窗长度（秒）
+  min_total_usd: 1_500_000          # 日间三所合并（BN+BB+OKX）60s 最小强平触发金额
+  night_multiplier: 3.0             # 睡眠时段门槛倍率（默认 01:30-07:00 为 $4.5M）
+  min_active_seconds: 8             # 脉冲密度触发：视窗内至少 N 个不同秒出现强平（且金额>=0.5x阈值），0=关闭
+  baseline_minutes: 60              # 基线回看分钟数
+  min_baseline_minutes: 10          # 启动暖机期分钟数
+  baseline_multiplier: 4.0          # 视窗强平额须达基线同长度均值的倍率（0=关闭）
+  end_ratio: 0.4                    # 视窗降到有效阈值 * end_ratio 以下开始计算平息
+  quiet_seconds: 25                 # 连续平息多少秒后结束事件
+  cluster_bin_usd: 50.0             # 强平密集价格区统计分桶宽度（USD）
+  max_timeline_rows: 5000
+
+schedule:
+  tz_offset_hours: 8.0              # 时区偏移（北京时间 UTC+8 = 8.0）
+  bedtime_report_time: "01:00"      # 每日睡前「挂树风险体检」自动推送时间（HH:MM 或 off）
+  morning_report_time: "07:00"      # 每日晨间「夜间复盘与拆对冲指南」推送时间（HH:MM 或 off）
+  sleep_window: "01:30-07:00"       # 夜间降噪时段（HH:MM-HH:MM 或 off）
+  night_mute_alerts: false          # true=睡眠时段仅静默记录进晨报，不弹实时强平推送
+  overnight_lookback_hours: 6.0     # 晨报与 /night 默认回看小时数（01:00 -> 07:00 = 6h）
+
+scoring:
+  oi_flush_full_pct: 0.8            # 15m 内全网合并 OI 净下降达此 % 即拿满去杠杆分
+  oi_build_warn_pct: 0.15           # 爆仓同时全网 OI 反而净增达此 % 触发「增仓顺势」禁区警告
+  basis_overshoot_pct: 0.06         # 期现基差偏离达此 % 拿满超调分
+  coinm_full_share: 0.15            # 币本位爆仓占比达此比例拿满质量分
+  retail_crowded_long: 2.3          # 散户多空比做多过热警戒线
+  retail_crowded_short: 0.65        # 散户多空比做空过热警戒线
+  cb_premium_bull_pct: 0.03         # Coinbase 正溢价（美国现货吸筹）参考阈值
+  cb_premium_bear_pct: -0.05        # Coinbase 负溢价（美国机构抛压）参考阈值
+
+storage:
+  path: btctrace.db
+  retention_days: 30
+  store_all_liquidations: true
+
+telegram:
+  enabled: false                    # 复制为 config.yaml 后设为 true，并配合 BTCTRACE_TG_TOKEN / BTCTRACE_TG_CHAT_ID
+  bot_token: "YOUR_BOT_TOKEN"       # 建议使用环境变量 BTCTRACE_TG_TOKEN（优先于本文件）
+  chat_id: "YOUR_CHAT_ID"           # 建议使用环境变量 BTCTRACE_TG_CHAT_ID（优先于本文件）
+  notify_on_start: true
+  notify_on_open: true
+  notify_on_close: true
+  start_cooldown_seconds: 180
+  timeout_seconds: 20
+  commands_enabled: true            # 启用 /check /night /status /events /set /reset /readme /help
+  poll_timeout_seconds: 25
+  allowed_user_ids: ""
+
+logging:
+  level: INFO

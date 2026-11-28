@@ -1,0 +1,805 @@
+#!/usr/bin/env python3
+"""btctrace - BTC 专属合约强平脉冲、接针衰竭度与过夜风控雷达。
+
+用法：
+  python btctrace.py                       # 实时监控 BTC 现货 + U本位 + 币本位
+  python btctrace.py --probe               # 探测全部 WS 握手与公开 REST 端点
+  python btctrace.py --check               # 立即执行一次睡前「挂树风险体检」
+  python btctrace.py --night [6]           # 立即生成近 N 小时夜间复盘与拆对冲指南
+  python btctrace.py --simulate            # 离线合成演示完整脉冲报警流程
+  python btctrace.py --list-events         # 列出已记录的强平事件
+  python btctrace.py --replay latest       # 离线重播事件详情
+  python btctrace.py --test-telegram       # 验证 Telegram Bot 配置
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import math
+import os
+import random
+import signal
+import sys
+import time
+from pathlib import Path
+
+from analyzer import (
+    BtcPulseDetector,
+    build_bedtime_checkup,
+    build_morning_report,
+    compute_price_cluster,
+)
+from collector import Bar1m, Liq, MarketCollector, MarketState
+from config import fmt_usd, load_config, local_dt, parse_hhmm
+from database import Database
+from telegram_bot import (
+    TelegramCommandPoller,
+    _plain,
+    allow_start_notify,
+    get_process_stats,
+    handle_telegram_command,
+    make_command_poller,
+    make_notifier,
+    msg_bedtime_checkup,
+    msg_morning_report,
+    msg_safety_alert,
+    msg_start,
+)
+
+log = logging.getLogger("btctrace")
+
+
+def _acquire_singleton_lock(lock_path: str | Path):
+    """获取跨平台单实例文件锁，防止意外多开导致共享公网 IP 触发交易所限流。"""
+    p = Path(lock_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    f = open(p, "a+", encoding="utf-8")
+    try:
+        try:
+            import fcntl
+
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except ImportError:
+            import msvcrt
+
+            f.seek(0)
+            if not f.read(1):
+                f.write(" ")
+                f.flush()
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError as exc:
+        try:
+            f.close()
+        except Exception:
+            pass
+        raise RuntimeError(f"Another BTCTrace instance is already running (lock: {p})") from exc
+
+    try:
+        f.seek(0)
+        f.truncate(0)
+        f.write(f"{os.getpid()}\n")
+        f.flush()
+    except OSError:
+        pass
+    return f
+
+
+def _release_singleton_lock(f) -> None:
+    if f is None:
+        return
+    try:
+        try:
+            import fcntl
+
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        except ImportError:
+            import msvcrt
+
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+    try:
+        f.close()
+    except OSError:
+        pass
+
+
+# --------------------------------------------------------------------------
+# 每日定时推送调度器（默认 UTC+8 01:00 睡前体检 & 07:00 晨间复盘）
+# --------------------------------------------------------------------------
+class DailyScheduler:
+    def __init__(self, db: Database) -> None:
+        self.db = db
+        saved = db.get_settings(prefix="scheduler.")
+        self.last_bedtime_date = saved.get("scheduler.last_bedtime_date", "")
+        self.last_morning_date = saved.get("scheduler.last_morning_date", "")
+
+    def _refresh_markers(self) -> None:
+        saved = self.db.get_settings(prefix="scheduler.")
+        self.last_bedtime_date = saved.get("scheduler.last_bedtime_date", "")
+        self.last_morning_date = saved.get("scheduler.last_morning_date", "")
+
+    @staticmethod
+    def _due_slot_date(now_ts: float, hhmm_str: str, tz_offset: float, last_date: str) -> str | None:
+        try:
+            parsed = parse_hhmm(hhmm_str)
+        except ValueError:
+            return None
+        if parsed is None:
+            return None
+        th, tm = parsed
+        dt = local_dt(now_ts, tz_offset)
+        cur_m = dt.hour * 60 + dt.minute
+        target_m = th * 60 + tm
+        diff = (cur_m - target_m) % 1440
+        if diff >= 20:
+            return None
+        slot_dt = local_dt(now_ts - diff * 60.0, tz_offset)
+        slot_date = slot_dt.strftime("%Y-%m-%d")
+        if slot_date == last_date:
+            return None
+        return slot_date
+
+    def check_due(self, det: BtcPulseDetector, now_ts: float | None = None) -> list[str]:
+        now = time.time() if now_ts is None else now_ts
+        self._refresh_markers()
+        due: list[str] = []
+
+        bed_date = self._due_slot_date(now, det.bedtime_time, det.tz_offset, self.last_bedtime_date)
+        if bed_date is not None:
+            self.last_bedtime_date = bed_date
+            self.db.set_settings({"scheduler.last_bedtime_date": bed_date})
+            due.append("bedtime")
+
+        morn_date = self._due_slot_date(now, det.morning_time, det.tz_offset, self.last_morning_date)
+        if morn_date is not None:
+            self.last_morning_date = morn_date
+            self.db.set_settings({"scheduler.last_morning_date": morn_date})
+            due.append("morning")
+
+        return due
+
+
+# --------------------------------------------------------------------------
+# 离线模拟器
+# --------------------------------------------------------------------------
+def _seed_simulation_state(state: MarketState, now: float) -> None:
+    cur_hr = int(now // 3600)
+    oi_pts: list[tuple[int, float, float, float]] = []
+    for i in range(168, 0, -1):
+        hr = cur_hr - i
+        base = 248_000.0 + (i % 17) * 900.0
+        if i <= 2:
+            oi_bn, oi_bb, oi_ox = 136_500.0, 72_000.0, 56_000.0
+        else:
+            oi_bn, oi_bb, oi_ox = base * 0.55, base * 0.27, base * 0.18
+        oi_pts.append((hr, oi_bn, oi_bb, oi_ox))
+    state.seed_oi_hourly(oi_pts, by_exchange=True)
+    # 15m 前 264,500 BTC -> 当前 261,400 BTC (三所同步去杠杆 -1.17%)
+    state.record_oi_snapshot(
+        now - 900.0,
+        84_000.0,
+        22_500.0,
+        30_000.0,
+        oi_bybit_usdt=52_000.0,
+        oi_bybit_coinm=20_000.0,
+        oi_okx_usdt=41_000.0,
+        oi_okx_coinm=15_000.0,
+    )
+    state.record_oi_snapshot(
+        now,
+        83_100.0,
+        22_200.0,
+        29_700.0,
+        oi_bybit_usdt=51_400.0,
+        oi_bybit_coinm=19_700.0,
+        oi_okx_usdt=40_500.0,
+        oi_okx_coinm=14_800.0,
+    )
+
+    with state._lock:
+        state.usdt_mark = 60_150.0
+        state.usdt_index = 60_200.0
+        state.usdt_basis_pct = -0.083
+        state.coinm_mark = 60_140.0
+        state.coinm_index = 60_200.0
+        state.coinm_basis_pct = -0.100
+        state.usdt_funding_pct = -0.008
+        state.coinm_funding_pct = -0.010
+        state.bybit_funding_pct = -0.006
+        state.okx_funding_pct = -0.007
+        state.global_ls_usdt = 0.92
+        state.top_ls_usdt = 1.65
+
+    state.record_cb_premium(now, 60_208.0, 60_180.0)
+
+    cur_min = int(now // 60)
+    for offset in range(-10, 2):
+        idx = cur_min + offset
+        # 现货在急跌后最近 5 分钟持续净买入抄底
+        spot_delta = 520_000.0 if offset >= -4 else -150_000.0
+        spot_vol = 3_500_000.0
+        spot_buy = (spot_vol + spot_delta) / 2.0
+        state.klines.upsert("SPOT", Bar1m(idx, 60_300.0, 60_350.0, 60_080.0, 60_180.0, spot_vol, spot_buy, spot_delta))
+        perp_delta = -800_000.0
+        perp_vol = 9_000_000.0
+        perp_buy = (perp_vol + perp_delta) / 2.0
+        state.klines.upsert("USDT", Bar1m(idx, 60_280.0, 60_320.0, 60_050.0, 60_150.0, perp_vol, perp_buy, perp_delta))
+
+
+async def simulate_feed(det: BtcPulseDetector, state: MarketState, stop: asyncio.Event) -> None:
+    now0 = time.time()
+    _seed_simulation_state(state, now0)
+    t0 = time.time()
+    log.info("[simulate] 3s 平静期 -> 9s 三所共振 BTC 多头杠杆出清插针 -> 18s 平息期，请观察 OPEN/CLOSED 日志")
+    try:
+        while time.time() - t0 < 30:
+            el = time.time() - t0
+            burst = 3 <= el < 12
+            if burst:
+                # 同步模拟 Binance / Bybit / OKX 多所共振强平，密集分布在 $60,110~$60,230
+                for sym, mkt, ex, usd_rng in (
+                    ("BTCUSDT", "USDT", "binance", (75_000, 145_000)),
+                    ("BTCUSDC", "USDC", "binance", (35_000, 80_000)),
+                    ("BTCUSD_PERP", "COINM", "binance", (35_000, 80_000)),
+                    ("BTCUSDT", "USDT", "bybit", (65_000, 130_000)),
+                    ("BTC-USDT-SWAP", "USDT", "okx", (55_000, 115_000)),
+                ):
+                    usd = random.uniform(*usd_rng)
+                    price = random.uniform(60_110.0, 60_230.0)
+                    now = time.time()
+                    det.on_liq(Liq(now, now, sym, mkt, "LONG", price, usd / price, usd, exchange=ex))
+            elif el < 3:
+                now = time.time()
+                det.on_liq(Liq(now, now, "BTCUSDT", "USDT", "LONG", 60_520.0, 0.15, 9_000.0, exchange="binance"))
+            await asyncio.sleep(1.0)
+    finally:
+        stop.set()
+
+
+# --------------------------------------------------------------------------
+# 主运行循环
+# --------------------------------------------------------------------------
+async def ticker(
+    det: BtcPulseDetector,
+    db: Database,
+    collector: MarketCollector,
+    scheduler: DailyScheduler,
+    notifier,
+    retention_days: float,
+    simulate: bool,
+) -> None:
+    last_purge = 0.0
+    last_beat = time.time()
+    last_sched = 0.0
+    loop = asyncio.get_running_loop()
+
+    while True:
+        await asyncio.sleep(1.0)
+        now = time.time()
+        det.tick(now)
+
+        if not simulate and now - last_sched >= 15.0:
+            last_sched = now
+            due = scheduler.check_due(det, now)
+            if due:
+                try:
+                    await loop.run_in_executor(None, collector.poll_fast, 5.0)
+                    await loop.run_in_executor(None, collector.poll_ls)
+                except Exception:
+                    log.debug("scheduled pre-report poll failed")
+                for slot in due:
+                    if slot == "bedtime":
+                        rep = build_bedtime_checkup(det.state, db, det.cfg, now_ts=now)
+                        txt = msg_bedtime_checkup(rep, tz_offset_hours=det.tz_offset, is_auto=True)
+                        log.info("🌙 sending scheduled bedtime checkup (score=%.1f)", rep["fragility_score"])
+                        if notifier:
+                            notifier.send(txt)
+                    elif slot == "morning":
+                        rep = build_morning_report(det.state, db, det.cfg, hours=det.lookback_hours, now_ts=now)
+                        txt = msg_morning_report(rep, tz_offset_hours=det.tz_offset, is_auto=True)
+                        log.info("☀️ sending scheduled morning report (regime=%s)", rep["regime"])
+                        if notifier:
+                            notifier.send(txt)
+
+        if now - last_beat >= 60:
+            last_beat = now
+            pstats = get_process_stats()
+            saf = collector.safety_summary(now)
+            oi_disp = det.state.oi_global_btc if det.state.oi_global_btc is not None else (det.state.oi_total_btc or 0.0)
+            log.info(
+                "heartbeat: liqs=%d  window=%s (%ds active)  oi=%.0f BTC  cb=%.3f%%  safety=%s(trips=%d)  cpu=%.1f%%  mem=%.1fMB  event=%s",
+                det.msg_count,
+                fmt_usd(det.window.total),
+                det.window.active_seconds,
+                oi_disp,
+                det.state.coinbase_premium_pct or 0.0,
+                saf["status"],
+                saf["total_trips"],
+                pstats["cpu_pct"] or 0.0,
+                pstats["rss_mb"] or 0.0,
+                det.event.id if det.event else "-",
+            )
+        if now - last_purge >= 3600:
+            last_purge = now
+            try:
+                db.purge(retention_days)
+            except Exception:
+                log.exception("purge failed")
+
+
+async def run(cfg: dict, simulate: bool) -> None:
+    db = Database(cfg["storage"]["path"])
+    stale = db.recover_open_events()
+    if stale:
+        log.info("marked %d unfinished event(s) from previous run as 'interrupted'", stale)
+
+    state = MarketState()
+    notifier = make_notifier(cfg)
+
+    def _on_circuit_trip(ex_name: str, pause_s: float, reason: str) -> None:
+        if notifier:
+            try:
+                notifier.send(msg_safety_alert(ex_name, pause_s, reason))
+            except Exception:
+                log.exception("failed to send circuit-trip safety alert")
+
+    collector = MarketCollector(cfg, state, on_circuit_trip=None if simulate else _on_circuit_trip)
+    base_cfg = {"detection": dict(cfg["detection"]), "schedule": dict(cfg["schedule"])}
+    det = BtcPulseDetector(
+        cfg,
+        db,
+        state,
+        notifier=notifier,
+        collector=None if simulate else collector,
+        base_cfg=base_cfg,
+    )
+    if not simulate:
+        loaded = det.load_persisted_params()
+        if loaded:
+            log.info("loaded persisted param overrides from db: %s", ", ".join(loaded))
+
+    warmup_summary = None
+    if not simulate:
+        loop = asyncio.get_running_loop()
+        log.info("warming up multi-exchange 1m klines, 7d OI (Binance/Bybit/OKX), Coinbase premium, and L/S ratios...")
+        warmup_summary = await loop.run_in_executor(None, collector.warmup, db, 8)
+        oi_disp = state.oi_global_btc if state.oi_global_btc is not None else (state.oi_total_btc or 0.0)
+        log.info(
+            "warmup complete: %d kline bars, %d OI hours, %d CB points, %d L/S points, global_oi=%.0f BTC (errors=%d)",
+            warmup_summary["klines"],
+            warmup_summary["oi_hours"],
+            warmup_summary.get("cb_points", 0),
+            warmup_summary["ls_points"],
+            oi_disp,
+            len(warmup_summary["errors"]),
+        )
+        if warmup_summary["errors"]:
+            log.warning("warmup partial errors: %s", "; ".join(warmup_summary["errors"][:4]))
+
+    scheduler = DailyScheduler(db)
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except (NotImplementedError, RuntimeError):
+            pass
+
+    poller: TelegramCommandPoller | None = None
+    if not simulate:
+        def _handle_tg_command(text: str, cid: str, uid: str | None) -> None:
+            if stop.is_set() or notifier is None:
+                return
+            try:
+                reply = handle_telegram_command(
+                    det, text, cid, bot_username=poller.bot_username if poller else None
+                )
+                if reply:
+                    notifier.send(reply)
+            except Exception:
+                log.exception("failed to handle telegram command")
+
+        def _dispatch_tg_command(text: str, cid: str, uid: str | None) -> None:
+            if stop.is_set() or loop.is_closed():
+                return
+            # 在 poller 后台线程里按需刷新一次实时 OI/基差，再把计算与回复投递到事件循环
+            head = text.strip().split(None, 1)[0].partition("@")[0].lower()
+            if head in ("/check", "/bedtime", "/risk", "/night", "/morning", "/overnight", "/status"):
+                try:
+                    collector.poll_fast(min_gap=15.0)
+                    if head in ("/check", "/bedtime", "/risk", "/night", "/morning", "/overnight"):
+                        collector.poll_ls()
+                except Exception:
+                    log.debug("on-demand command poll failed")
+            try:
+                loop.call_soon_threadsafe(_handle_tg_command, text, cid, uid)
+            except RuntimeError:
+                pass
+
+        poller = make_command_poller(cfg, notifier, _dispatch_tg_command)
+        if poller:
+            poller.start()
+
+    d = cfg["detection"]
+    sch = cfg["schedule"]
+    log.info(
+        "BTCTrace started | day=%s night=x%s (%s) density=%ss | bedtime=%s morning=%s | db=%s | tg=%s",
+        fmt_usd(float(d["min_total_usd"])),
+        d["night_multiplier"],
+        sch["sleep_window"],
+        d["min_active_seconds"],
+        sch["bedtime_report_time"],
+        sch["morning_report_time"],
+        db.path,
+        "on" if notifier else "off",
+    )
+
+    def _on_ws_ready() -> None:
+        tg_cfg = cfg["telegram"]
+        if not (notifier and tg_cfg.get("notify_on_start", True)):
+            return
+        cooldown = float(tg_cfg.get("start_cooldown_seconds", 180))
+        if not allow_start_notify(db.path, cooldown):
+            log.warning("startup telegram notification suppressed (rate limit within %.0fs)", cooldown)
+            return
+        notifier.send(
+            msg_start(
+                cfg,
+                stale=stale,
+                overridden=det.overrides,
+                commands_enabled=poller is not None,
+                warmup=warmup_summary,
+            )
+        )
+
+    tasks = [
+        asyncio.create_task(
+            ticker(
+                det,
+                db,
+                collector,
+                scheduler,
+                notifier,
+                float(cfg["storage"]["retention_days"]),
+                simulate,
+            )
+        )
+    ]
+    if simulate:
+        tasks.append(asyncio.create_task(simulate_feed(det, state, stop)))
+    else:
+        src = cfg["source"]
+        tasks.append(
+            asyncio.create_task(
+                collector.ws_stream_loop(
+                    "fstream", src["fstream_ws_url"], None, det.on_liq, on_first_connect=_on_ws_ready
+                )
+            )
+        )
+        tasks.append(
+            asyncio.create_task(
+                collector.ws_stream_loop("dstream", src["dstream_ws_url"], "COINM", det.on_liq)
+            )
+        )
+        tasks.append(
+            asyncio.create_task(
+                collector.ws_stream_loop("spot", src["spot_ws_url"], "SPOT", det.on_liq)
+            )
+        )
+        if src.get("bybit_enabled", True):
+            tasks.append(
+                asyncio.create_task(
+                    collector.ws_bybit_loop(
+                        "bybit_lin", src["bybit_linear_ws_url"], "allLiquidation.BTCUSDT", det.on_liq
+                    )
+                )
+            )
+            tasks.append(
+                asyncio.create_task(
+                    collector.ws_bybit_loop(
+                        "bybit_inv", src["bybit_inverse_ws_url"], "allLiquidation.BTCUSD", det.on_liq
+                    )
+                )
+            )
+        if src.get("okx_enabled", True):
+            tasks.append(
+                asyncio.create_task(
+                    collector.ws_okx_loop("okx", src["okx_ws_url"], det.on_liq)
+                )
+            )
+        tasks.append(asyncio.create_task(collector.rest_poll_loop(db)))
+
+    try:
+        await stop.wait()
+    finally:
+        if poller:
+            poller.close()
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await det.drain()
+        det.shutdown()
+        if notifier:
+            notifier.close()
+        db.close()
+        log.info("shutdown complete")
+
+
+# --------------------------------------------------------------------------
+# CLI 子命令：--probe / --check / --night / --list-events / --replay / --test-telegram
+# --------------------------------------------------------------------------
+def cmd_probe(cfg: dict) -> int:
+    state = MarketState()
+    collector = MarketCollector(cfg, state)
+    print("Probing Binance/Bybit/OKX/Coinbase BTC WS handshakes & public REST endpoints...")
+    res = collector.probe()
+    print("\n── WebSocket Handshakes ──")
+    for name, info in res["ws"].items():
+        mark = "✅" if info["ok"] else "❌"
+        detail = info.get("status") or info.get("error")
+        print(f"  {mark} {name:<10} {detail}")
+    print("\n── Public REST Endpoints ──")
+    for name, info in res["rest"].items():
+        mark = "✅" if info["ok"] else "❌"
+        detail = info.get("sample_type") or info.get("error")
+        print(f"  {mark} {name:<16} {detail}")
+    return 0 if res["ok"] else 1
+
+
+def cmd_check(cfg: dict) -> int:
+    db = Database(cfg["storage"]["path"])
+    try:
+        state = MarketState()
+        collector = MarketCollector(cfg, state)
+        collector.warmup(db=db, hours_kline=5)
+        rep = build_bedtime_checkup(state, db, cfg)
+        print(_plain(msg_bedtime_checkup(rep, tz_offset_hours=float(cfg["schedule"]["tz_offset_hours"]))))
+        return 0
+    finally:
+        db.close()
+
+
+def cmd_night(cfg: dict, hours: float | None) -> int:
+    db = Database(cfg["storage"]["path"])
+    try:
+        state = MarketState()
+        collector = MarketCollector(cfg, state)
+        h = float(hours if (hours is not None and hours > 0) else cfg["schedule"]["overnight_lookback_hours"])
+        collector.warmup(db=db, hours_kline=min(16, int(math.ceil(h)) + 1))
+        rep = build_morning_report(state, db, cfg, hours=h)
+        print(_plain(msg_morning_report(rep, tz_offset_hours=float(cfg["schedule"]["tz_offset_hours"]))))
+        return 0
+    finally:
+        db.close()
+
+
+def cmd_list_events(cfg: dict) -> None:
+    path = cfg["storage"]["path"]
+    if not Path(path).exists():
+        print(f"database not found: {path}")
+        return
+    db = Database(path)
+    try:
+        rows = db.list_events(20)
+        if not rows:
+            print("no events recorded yet")
+            return
+        tz_h = float(cfg["schedule"].get("tz_offset_hours", 8.0))
+        for r in rows:
+            dur = (r["ended_at"] or r["started_at"]) - r["started_at"]
+            t_loc = local_dt(r["started_at"], tz_h).strftime("%m-%d %H:%M")
+            sc = f"{r['exhaustion_score']:4.0f}" if r["exhaustion_score"] is not None else "   -"
+            cl = (
+                f"${r['cluster_low']:,.0f}~${r['cluster_high']:,.0f}"
+                if r["cluster_low"] is not None
+                else "-"
+            )
+            print(
+                f"{r['id']} ({t_loc})  {r['status']:<11}  side={r['dominant_side']:<5}  "
+                f"total={fmt_usd(r['total_usd'] or 0):>9}  score={sc} ({r['verdict'] or '-'})  cluster={cl}  dur={dur:.0f}s"
+            )
+    finally:
+        db.close()
+
+
+def _ts_full(ts: float, tz_h: float = 8.0) -> str:
+    return local_dt(ts, tz_h).strftime("%Y-%m-%d %H:%M:%S") + f".{int(ts % 1 * 1000):03d} (UTC{tz_h:+g})"
+
+
+def _ts_ms(ts: float, tz_h: float = 8.0) -> str:
+    return local_dt(ts, tz_h).strftime("%H:%M:%S") + f".{int(ts % 1 * 1000):03d}"
+
+
+def cmd_replay(cfg: dict, ref: str, max_rows: int) -> int:
+    path = cfg["storage"]["path"]
+    if not Path(path).exists():
+        print(f"database not found: {path}  (use --db to point at another file)")
+        return 1
+    db = Database(path)
+    try:
+        rows = db.find_events(ref)
+        if not rows:
+            print(f"event '{ref}' not found. Try: python btctrace.py --list-events")
+            return 1
+        if len(rows) > 1:
+            print(f"'{ref}' matches {len(rows)} events, be more specific:")
+            for r in rows:
+                print(f"  {r['id']}")
+            return 1
+        ev = rows[0]
+        tl = db.get_timeline(ev["id"])
+        _print_replay(db, ev, tl, max_rows, cfg)
+        return 0
+    finally:
+        db.close()
+
+
+def _print_replay(db: Database, ev, tl: list, max_rows: int, cfg: dict) -> None:
+    W = 72
+    tz_h = float(cfg["schedule"].get("tz_offset_hours", 8.0))
+    total = ev["total_usd"] or 0.0
+    long_pct = 100.0 * (ev["long_usd"] or 0.0) / total if total else 0.0
+    print("═" * W)
+    print(" ⚡ BTCTrace REPLAY")
+    print("═" * W)
+    if not tl:
+        print(f" Event : {ev['id']}  [{ev['status']}]")
+        print(" (no timeline rows stored)")
+        return
+
+    t0, t1 = tl[0]["ts"], tl[-1]["ts"]
+    print(f" Event        : {ev['id']}  [{ev['status']}]  trigger={ev['trigger_reason'] or '-'}  night={bool(ev['is_night_mode'])}")
+    print(f" Started      : {_ts_full(t0, tz_h)}")
+    print(f" Duration     : {t1 - t0:.1f}s")
+    print(f" Total        : {fmt_usd(total)}  ({ev['n_liquidations']} liqs, {ev['active_seconds']} active secs)")
+    print(f" Peak Window  : {fmt_usd(ev['peak_window_usd'] or 0)}  (trigger {fmt_usd(ev['trigger_total_usd'] or 0)})")
+    print(f" Long / Short : {long_pct:.0f}% / {100 - long_pct:.0f}%")
+    print(f" Markets      : USDT {fmt_usd(ev['usdt_usd'] or 0)} · USDC {fmt_usd(ev['usdc_usd'] or 0)} · COIN-M {fmt_usd(ev['coinm_usd'] or 0)}")
+    print(f" Exchanges    : BN {fmt_usd(ev['binance_usd'] or 0)} · BB {fmt_usd(ev['bybit_usd'] or 0)} · OKX {fmt_usd(ev['okx_usd'] or 0)}")
+
+    if ev["price_low"] is not None:
+        print(f" Price Range  : ${ev['price_low']:,.0f} ~ ${ev['price_high']:,.0f}  (VWAP ${ev['vwap_price']:,.0f})")
+    if ev["cluster_low"] is not None:
+        print(f" Liq Cluster  : ${ev['cluster_low']:,.0f} ~ ${ev['cluster_high']:,.0f}  "
+              f"({fmt_usd(ev['cluster_usd'] or 0)}, {ev['cluster_share_pct'] or 0:.0f}% of total)")
+
+    analysis = json.loads(ev["analysis_json"]) if ev["analysis_json"] else {}
+    if analysis:
+        print("\n── Exhaustion Analysis ─────────────────────────────────────────────────")
+        print(f" Verdict      : {analysis.get('badge')}  (score {analysis.get('score')}/100)  {analysis.get('resonance_tag') or ''}")
+        dims = analysis.get("dims") or {}
+        print(f" Dimensions   : ΔOI={dims.get('oi')}/35  Flow&Basis={dims.get('flow_basis')}/30  "
+              f"Quality={dims.get('liq_quality')}/20  Crowding={dims.get('crowding')}/15")
+        if analysis.get("oi_change_btc") is not None:
+            print(f" ΔOI (15m)    : {analysis['oi_change_btc']:+,.0f} BTC ({analysis['oi_change_pct']:+.2f}%)")
+        if analysis.get("cb_premium_pct") is not None:
+            print(f" CB Premium   : {analysis['cb_premium_pct']:+.3f}%")
+        print(f" 5m CVD       : Spot {fmt_usd(analysis.get('spot_delta_5m') or 0)}  |  Perp {fmt_usd(analysis.get('perp_delta_5m') or 0)}")
+        print(f" Advice       : {analysis.get('advice')}")
+
+    cluster = compute_price_cluster(tl, float(cfg["detection"].get("cluster_bin_usd", 50.0)))
+    if cluster["top_bins"]:
+        print("\n── Top Liquidation Price Bins ──────────────────────────────────────────")
+        mx = max(b["usd"] for b in cluster["top_bins"]) or 1.0
+        for b in cluster["top_bins"]:
+            bar = "█" * int(round(24 * b["usd"] / mx))
+            print(f"  ${b['bin_low']:>8,.0f}~${b['bin_high']:<8,.0f} {bar:<24} {fmt_usd(b['usd']):>9} ({b['count']})")
+
+    print("\n── Timeline ────────────────────────────────────────────────────────────")
+    cum = 0.0
+    shown = 0
+    for r in tl:
+        cum += r["notional_usd"]
+        if max_rows and shown >= max_rows:
+            continue
+        icon = "🔴" if r["side"] == "LONG" else "🟢"
+        print(
+            f"  T+{r['ts'] - t0:6.2f}s {_ts_ms(r['ts'], tz_h)} {icon} {r['symbol']:<12} "
+            f"{fmt_usd(r['notional_usd']):>9} @ ${r['price']:<9,.1f}  Σ {fmt_usd(cum):>9}"
+        )
+        shown += 1
+    if shown < len(tl):
+        print(f"  ... {len(tl) - shown} more rows hidden (use --rows 0 to show all)")
+
+    tl_sum = sum(r["notional_usd"] for r in tl)
+    cnt, raw_sum = db.conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(notional_usd), 0) FROM liquidations WHERE ts BETWEEN ? AND ?",
+        (t0, t1),
+    ).fetchone()
+    print("\n── Cross-check vs raw liquidations table ───────────────────────────────")
+    if cnt == 0:
+        print("  raw table has no rows in this range (store_all_liquidations off, or purged)")
+    else:
+        print(f"  timeline: {len(tl)} rows / {fmt_usd(tl_sum)}   raw: {cnt} rows / {fmt_usd(raw_sum)}")
+    print("═" * W)
+
+
+def cmd_test_telegram(cfg: dict) -> int:
+    n = make_notifier(cfg, force=True)
+    if n is None:
+        print("Telegram not configured. Set [telegram] bot_token/chat_id or BTCTRACE_TG_TOKEN / BTCTRACE_TG_CHAT_ID.")
+        return 1
+    ok = n.deliver(
+        "\n".join([
+            "🧪 *BTCTrace 测试讯息*",
+            "如果你能看到这条讯息，说明你的 BTC 专属监控 Bot 已就绪。✅",
+        ])
+    )
+    n.close(1)
+    print("✅ test message sent" if ok else "❌ failed to send")
+    return 0 if ok else 1
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="BTCTrace - Dedicated BTC liquidation & overnight risk monitor")
+    ap.add_argument("-c", "--config", default="config.yaml")
+    ap.add_argument("--db", help="override storage.path")
+    ap.add_argument("--probe", action="store_true", help="smoke-test Binance BTC WS & REST endpoints")
+    ap.add_argument("--check", action="store_true", help="run bedtime tree-hanging risk checkup once and exit")
+    ap.add_argument("--night", nargs="?", type=float, const=0.0, help="run overnight report for N hours (default from config)")
+    ap.add_argument("--simulate", action="store_true", help="run offline synthetic cascade simulation")
+    ap.add_argument("--list-events", action="store_true", help="print recorded events and exit")
+    ap.add_argument("--replay", metavar="EVENT_ID", help="replay stored event ('latest' or id prefix)")
+    ap.add_argument("--rows", type=int, default=60, help="max timeline rows in replay (0 = all)")
+    ap.add_argument("--test-telegram", action="store_true", help="send test Telegram message and exit")
+    args = ap.parse_args()
+
+    cfg = load_config(args.config)
+    logging.basicConfig(
+        level=getattr(logging, str(cfg["logging"]["level"]).upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    if args.db:
+        cfg["storage"]["path"] = args.db
+
+    if args.probe:
+        sys.exit(cmd_probe(cfg))
+    if args.check:
+        sys.exit(cmd_check(cfg))
+    if args.night is not None:
+        sys.exit(cmd_night(cfg, args.night if args.night > 0 else None))
+    if args.test_telegram:
+        sys.exit(cmd_test_telegram(cfg))
+    if args.list_events:
+        cmd_list_events(cfg)
+        return
+    if args.replay:
+        sys.exit(cmd_replay(cfg, args.replay, args.rows))
+
+    if args.simulate:
+        if not args.db:
+            cfg["storage"]["path"] = "btctrace_sim.db"
+        cfg["detection"].update(
+            window_seconds=12,
+            min_total_usd=400_000,
+            night_multiplier=1.0,
+            min_active_seconds=6,
+            quiet_seconds=4,
+            baseline_multiplier=0.0,
+        )
+        cfg["schedule"]["sleep_window"] = "off"
+        asyncio.run(run(cfg, simulate=True))
+        return
+
+    lock_handle = None
+    if cfg.get("safety", {}).get("enable_singleton_lock", True):
+        lock_path = Path(cfg["storage"]["path"]).with_suffix(".lock")
+        try:
+            lock_handle = _acquire_singleton_lock(lock_path)
+        except RuntimeError as exc:
+            log.error("%s", exc)
+            sys.exit(1)
+    try:
+        asyncio.run(run(cfg, simulate=False))
+    finally:
+        _release_singleton_lock(lock_handle)
+
+
+if __name__ == "__main__":
+    main()
