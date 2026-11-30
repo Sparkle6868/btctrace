@@ -83,7 +83,7 @@ DEFAULTS: dict = {
     },
     "storage": {
         "path": "btctrace.db",
-        "retention_days": 30,
+        "retention_days": 0,
         "store_all_liquidations": True,
     },
     "telegram": {

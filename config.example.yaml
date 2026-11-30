@@ -74,7 +74,7 @@ scoring:
 
 storage:
   path: btctrace.db
-  retention_days: 30
+  retention_days: 0  # 0 表示关闭自动清理
   store_all_liquidations: true
 
 telegram:
