@@ -103,8 +103,9 @@ class TestUnitAndCoinMMath(unittest.TestCase):
             },
         }
         store = col.KlineStore()
-        v1, sb1 = col.parse_kline_ws(sp_ws_1, forced_venue="SPOT")
-        v2, sb2 = col.parse_kline_ws(sp_ws_2, forced_venue="SPOT")
+        with mock.patch.object(col.time, "time", side_effect=[1700000050.0, 1700000060.0]):
+            v1, sb1 = col.parse_kline_ws(sp_ws_1, forced_venue="SPOT")
+            v2, sb2 = col.parse_kline_ws(sp_ws_2, forced_venue="SPOT")
         store.upsert(v1, sb1)
         store.upsert(v2, sb2)  # same minute_idx -> overwrite in place, not sum!
         flow = store.window_flow(5, now_ts=1700000090.0)
@@ -152,7 +153,7 @@ class TestExhaustionAndClusters(unittest.TestCase):
 
         # Scenario A: Classic Left-Side Wick
         st_a = col.MarketState()
-        st_a.record_oi_snapshot(now - 900, 80_000.0, 20_000.0, 30_000.0)  # 130,000
+        st_a.record_oi_snapshot(now - 930, 80_000.0, 20_000.0, 30_000.0)  # 130,000
         st_a.record_oi_snapshot(now, 79_200.0, 19_800.0, 29_700.0)        # 128,700 (-1.0%)
         with st_a._lock:
             st_a.usdt_basis_pct = -0.08
@@ -164,14 +165,17 @@ class TestExhaustionAndClusters(unittest.TestCase):
             "started_at": now - 20, "total_usd": 1_200_000.0, "long_usd": 1_150_000.0,
             "short_usd": 50_000.0, "coinm_usd": 250_000.0, "active_seconds": 10, "dominant_side": "LONG",
         }
-        res_a = az.evaluate_exhaustion(ev_a, st_a, self.cfg, ref_oi_btc=130_000.0, now_ts=now)
+        st_a.record_quotes(now, {
+            "usdt_basis_pct": st_a.usdt_basis_pct, "usdt_funding_pct": st_a.usdt_funding_pct,
+        })
+        res_a = az.evaluate_exhaustion(ev_a, st_a, self.cfg, now_ts=now)
         self.assertGreaterEqual(res_a["score"], 65.0)
         self.assertEqual(res_a["verdict"], "reversal_watch")
         self.assertFalse(res_a["trend_warning"])
 
         # Scenario B: Falling Knife (OI increases +0.4%, Spot dumping)
         st_b = col.MarketState()
-        st_b.record_oi_snapshot(now - 900, 80_000.0, 20_000.0, 30_000.0)  # 130,000
+        st_b.record_oi_snapshot(now - 930, 80_000.0, 20_000.0, 30_000.0)  # 130,000
         st_b.record_oi_snapshot(now, 80_350.0, 20_050.0, 30_120.0)        # 130,520 (+0.4%)
         with st_b._lock:
             st_b.usdt_basis_pct = 0.02
@@ -183,7 +187,10 @@ class TestExhaustionAndClusters(unittest.TestCase):
             "started_at": now - 20, "total_usd": 1_200_000.0, "long_usd": 1_150_000.0,
             "short_usd": 50_000.0, "coinm_usd": 100_000.0, "active_seconds": 9, "dominant_side": "LONG",
         }
-        res_b = az.evaluate_exhaustion(ev_b, st_b, self.cfg, ref_oi_btc=130_000.0, now_ts=now)
+        st_b.record_quotes(now, {
+            "usdt_basis_pct": st_b.usdt_basis_pct, "usdt_funding_pct": st_b.usdt_funding_pct,
+        })
+        res_b = az.evaluate_exhaustion(ev_b, st_b, self.cfg, now_ts=now)
         self.assertTrue(res_b["trend_warning"])
         self.assertTrue(res_b["spot_dump_warning"])
         self.assertEqual(res_b["verdict"], "trend_danger")
@@ -293,6 +300,325 @@ class TestExhaustionAndClusters(unittest.TestCase):
             db.close()
 
 
+class TestEventEvidenceAndRetest(unittest.TestCase):
+    def test_precursor_excludes_late_state_and_incomplete_bars(self) -> None:
+        t = 1_700_000_040.0  # on a minute boundary
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(str(Path(tmp) / "test.db"))
+            state = col.MarketState()
+            state.record_oi_snapshot(t - 600, 1_000, None, None, oi_bybit_usdt=300)
+            state.record_oi_snapshot(t - 60, 1_004, None, None, oi_okx_usdt=500)
+            state.record_oi_snapshot(t + 10, 500, None, None, oi_bybit_usdt=300)
+            state.record_quotes(t - 30, {"usdt_basis_pct": -0.02, "usdt_funding_pct": 0.025})
+            state.record_quotes(t + 5, {"usdt_basis_pct": 0.30})
+            for idx in range(int(t // 60) - 9, int(t // 60)):
+                state.klines.upsert("USDT", col.Bar1m(
+                    idx, 60_000, 60_000, 59_600, 59_700, 10, 0, -10,
+                    received_at=(idx + 1) * 60 + 0.05,
+                ))
+            state.klines.upsert("SPOT", col.Bar1m(
+                int(t // 60) - 2, 60_000, 60_000, 59_000, 59_000, 1e8, 0, -1e8, closed=False,
+            ))
+            with_database = db_mod.Database(cfg["storage"]["path"])
+            try:
+                with_database.insert_liquidations([
+                    (t - 20, "BTCUSDT", "USDT", "LONG", 60_000, 1, 60_000, "binance", t - 19),
+                    (t - 10, "BTCUSDT", "USDT", "LONG", 59_999, 1, 59_999, "binance", t + 1),
+                    (t, "BTCUSDT", "USDT", "LONG", 59_998, 1, 59_998, "binance", t),
+                ])
+                pre = az.evaluate_precursor(
+                    state, with_database, cfg, now_ts=t + 20, event_started_at=t,
+                    markets=[{"exchange": venue, "symbol": "BTCUSDT"} for venue in ("binance", "bybit")],
+                )
+                self.assertAlmostEqual(pre["oi_change_pct"], 0.4)
+                self.assertEqual(len(pre["oi_evidence"]["markets"]), 1)
+                self.assertEqual(pre["basis_pct"], -0.02)
+                self.assertEqual(pre["pre_liq_usd"], 60_000)
+                self.assertIsNone(pre["spot_delta_usd"])
+                self.assertEqual(pre["perp_delta_usd"], -80)
+                self.assertEqual(pre["strongest"]["exchange"], "binance")
+                self.assertIsNone(pre["candidates"][1]["score"])
+                self.assertIsNone(state.compare_contract_oi(t - 600, t + 201)["change_pct"])
+            finally:
+                with_database.close()
+
+    def test_stale_liquidations_stay_in_raw_storage_and_out_of_events(self) -> None:
+        now = 1_700_000_040.0
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(str(Path(tmp) / "test.db"))
+            cfg["schedule"]["sleep_window"] = "off"
+            db = db_mod.Database(cfg["storage"]["path"])
+            state = col.MarketState()
+            det = az.BtcPulseDetector(cfg, db, state)
+
+            def send(ts, arrival, exchange="binance", usd=100_000, price=61_449):
+                det.on_liq(col.Liq(ts, arrival, "BTCUSDT", "USDT", "SHORT", price, 1, usd, exchange))
+
+            try:
+                for n in range(7, 0, -1):
+                    send(now - n, now - n)
+                send(now - 25_179, now, "okx", price=60_520)
+                send(now + 6, now, "okx")
+                send(0, now, "okx")
+                det.tick(now)
+                self.assertIsNone(det.event)
+                self.assertEqual(det.window.active_seconds, 7)
+                self.assertEqual(det.baseline.sum, 700_000)
+                self.assertEqual(sum(det.rejected_liqs.values()), 3)
+
+                send(now, now + 1)
+                det.tick(now + 1)
+                event = det.event
+                self.assertIsNotNone(event)
+                self.assertEqual(event.trigger_reason, "density")
+                self.assertIsNone(event.analysis["precursor"]["score"])
+                anchor = now - 7
+                self.assertEqual(event.oi_anchor_at, anchor)
+                self.assertIn("前兆", tg.msg_event_open(event, 60))
+                self.assertIn("不可评估", tg.msg_event_open(event, 60))
+                send(now - 12, now + 2, "bybit")
+                send(now - 60_117, now + 3, "okx", price=58_454)
+                det.tick(now + 26)
+                det.tick(now + 87)
+                self.assertIsNone(det.event)
+                self.assertEqual(event.oi_anchor_at, anchor)
+                self.assertLess(event.analysis["magnets"]["end_ts"], anchor)
+                self.assertEqual(event.analysis["precursor"]["end_ts"], anchor)
+                self.assertEqual(event.total, 900_000)
+                self.assertEqual(event.cluster["price_low"], 61_449)
+                self.assertEqual(len(db.get_timeline(event.id)), 9)
+                self.assertTrue(all(row["arrival"] is not None for row in db.get_timeline(event.id)))
+                self.assertEqual(len(db.get_liquidations_range(0, now + 6)), 13)
+                self.assertIn("触发至收口 86s", tg.msg_event_close(event, "closed"))
+            finally:
+                db.close()
+
+    def test_rolling_window_expires_out_of_order_events_and_caps_clock_skew(self) -> None:
+        window = az.BtcRollingWindow(60)
+        for ts, arrival in ((100, 100), (90, 101), (104, 102), (103, 103)):
+            window.add(col.Liq(ts, arrival, "BTCUSDT", "USDT", "SHORT", 61_000, 1, 100))
+        self.assertEqual(set(window.second_counts), {90, 100, 102, 103})
+        window.expire(151)
+        self.assertEqual(set(window.second_counts), {100, 102, 103})
+        self.assertEqual(window.total, 300)
+
+    def test_close_flow_and_retest_labels_use_the_liquidated_side(self) -> None:
+        for side, amount, label in (("LONG", -75_210_000, "卖"), ("SHORT", 75_210_000, "买")):
+            flush = az.evaluate_flush_quality({"oi_change_pct": 0.01}, {
+                "dominant_side": side, "oi_change_pct": 0.08, "perp_delta_5m": amount,
+            })
+            self.assertIn(f"{label}盘仍在推进", flush["badge"])
+            self.assertIn(f"净{label} $75.21M", flush["note"])
+        self.assertEqual(az.event_retest_label({"status": "held", "side": "SHORT"}), "反抽受阻")
+        self.assertEqual(az.event_retest_label({"status": "held", "side": "LONG"}), "回踩守住")
+
+    def test_event_retest_survives_restart_and_notifies_once(self) -> None:
+        t = 1_700_000_040.0
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(str(Path(tmp) / "test.db"))
+            cfg["schedule"]["sleep_window"] = "off"
+            db = db_mod.Database(cfg["storage"]["path"])
+            state = col.MarketState()
+            messages = []
+
+            class Notifier:
+                send = staticmethod(messages.append)
+
+            try:
+                det = az.BtcPulseDetector(cfg, db, state, notifier=Notifier())
+                det.on_liq(col.Liq(t, t + 1, "BTCUSDT", "USDT", "LONG", 60_000, 30, 1_800_000))
+                det.on_liq(col.Liq(t - 1, t + 2, "BTCUSDT", "USDT", "LONG", 59_950, 1, 59_950, "bybit"))
+                det.tick(t + 3)
+                ev = det.event
+                self.assertEqual(ev.started_at, t - 1)
+                self.assertEqual(ev.last_ts, t)
+                self.assertEqual(ev.analysis["spread"][0]["exchange"], "bybit")
+                original_open = ev.open_snapshot.copy()
+                det.tick(t + 88)
+                self.assertIsNone(det.event)
+                self.assertEqual(ev.analysis["open_snapshot"], original_open)
+                self.assertEqual(ev.analysis["event_times"]["close_ts"], t + 88)
+                self.assertEqual(ev.analysis["retest"]["status"], "pending")
+                start = int(ev.analysis["retest"]["start_ts"])
+                original_deadline = start + 10 * 60
+                self.assertIn("观察中 · 截至 " + tg._fmt_local_hm(original_deadline), messages[-1])
+                reply = tg.handle_telegram_command(det, "/set retest 15", "123", now=t + 90)
+                self.assertIn("15m", reply)
+                self.assertEqual(ev.analysis["retest"]["deadline_ts"], original_deadline)
+                db.close()
+                db = db_mod.Database(cfg["storage"]["path"])
+                fresh_cfg = _make_cfg(db.path)
+                fresh_cfg["schedule"]["sleep_window"] = "off"
+                det = az.BtcPulseDetector(fresh_cfg, db, state, notifier=Notifier())
+                self.assertIn("retest_minutes", det.load_persisted_params())
+                self.assertEqual(det.get_params()["retest_minutes"], 15)
+                idx = start // 60
+                state.klines.upsert("USDT", col.Bar1m(idx, 60_010, 60_100, 60_005, 60_070, 0, 0, 0))
+                state.klines.upsert("USDT", col.Bar1m(idx + 1, 60_070, 60_080, 60_000, 60_030, 0, 0, 0))
+                det.tick(start + 121)
+                det.tick(start + 130)
+                saved = json.loads(db.find_events(ev.id)[0]["analysis_json"])
+                self.assertEqual(saved["retest"]["status"], "held")
+                self.assertEqual(saved["retest"]["deadline_ts"], original_deadline)
+                self.assertEqual(len(saved["retest"]["bars"]), 2)
+                self.assertEqual(sum("回踩守住" in message for message in messages), 1)
+                self.assertEqual(db.pending_retests(), [])
+                db.upsert_metrics_bulk({
+                    "minute_ts": start + i * 60, "usdt_low": 59_940, "usdt_high": 60_100,
+                } for i in range(5))
+                output = io.StringIO()
+                with mock.patch("sys.stdout", output):
+                    bt._print_post_close_outcomes(db, {**saved["retest"], "reference_close": 60_000})
+                self.assertIn("突破事件极值 · 最大逆向波动 0.10%", output.getvalue())
+                self.assertIn("15m  样本 5/15", output.getvalue())
+            finally:
+                db.close()
+
+    def test_retest_timeout_break_and_gap(self) -> None:
+        start = 1_700_000_040
+        spec = {"status": "pending", "start_ts": start, "deadline_ts": start + 120,
+                "side": "SHORT", "cluster_low": 60_000, "cluster_high": 60_020, "extreme": 60_040}
+        state = col.MarketState()
+        idx = start // 60
+        state.klines.upsert("USDT", col.Bar1m(idx + 1, 60_030, 60_080, 60_000, 60_030, 0, 0, 0))
+        self.assertIsNone(az.evaluate_retest(spec, state, start + 120))
+        self.assertEqual(az.evaluate_retest(spec, state, start + 135)["status"], "insufficient")
+        state.klines.upsert("USDT", col.Bar1m(idx, 60_000, 60_030, 59_980, 60_000, 0, 0, 0))
+        self.assertEqual(az.evaluate_retest(spec, state, start + 120)["status"], "invalidated")
+        state.klines.upsert("USDT", col.Bar1m(idx + 1, 60_000, 60_030, 59_980, 60_000, 0, 0, 0))
+        self.assertEqual(az.evaluate_retest(spec, state, start + 120)["status"], "expired")
+
+
+class TestMarketDataQuality(unittest.TestCase):
+    def test_native_inverse_oi_ignores_price_revaluation(self) -> None:
+        state = col.MarketState()
+        inverse = ("binance", "BTCUSD_PERP")
+        linear = ("binance", "BTCUSDT")
+        t = 1_700_000_040.0
+        state.record_oi_snapshot(t, 100, None, 100, native={
+            inverse: col.ContractOI(60_000, "contracts", 100),
+            linear: col.ContractOI(100, "BTC", 100),
+        })
+        state.record_oi_snapshot(t + 60, 102, None, 120, native={
+            inverse: col.ContractOI(60_000, "contracts", 120),
+            linear: col.ContractOI(102, "BTC", 102),
+        })
+        delta = state.compare_contract_oi(t, t + 60)
+        self.assertAlmostEqual(delta["change_pct"], 1)
+        self.assertEqual(delta["markets"][1]["change_pct"], 0)
+        self.assertEqual(delta["markets"][1]["end_btc"], 100)
+        self.assertEqual(col._bybit_single_oi({"openInterest": "200"}), 100)
+
+    def test_coinbase_premium_uses_fresh_spot_trades_at_face_value(self) -> None:
+        t = 1_700_000_040.0
+        state = col.MarketState()
+        collector = col.MarketCollector(_make_cfg(":memory:"), state)
+        state.klines.upsert("USDT", col.Bar1m(int(t // 60), 60_000, 60_100, 59_990, 60_060, 0, 0, 0,
+                                             received_at=t - 1))
+        data = {
+            "cb_tk": {"price": "59880", "time": "2023-11-14T22:13:59Z",
+                      "bid": "60298", "ask": "60302"},
+            "cb_usdt": {"bid": "0.9979", "ask": "0.9981"},
+            "bn_spot_trade": [{"price": "60000", "time": int(t * 1000)}],
+            "bn_spot_book": {"bidPrice": "59999", "askPrice": "60001"},
+        }
+        timings = {key: (t - 1, t) for key in data}
+        quotes = collector._spot_quotes(data, timings, t)
+        self.assertAlmostEqual(quotes["coinbase_premium_pct"], -0.2)
+        self.assertEqual(quotes["cb_premium_basis"], col.CB_PREMIUM_BASIS)
+        self.assertAlmostEqual(quotes["perp_spot_basis_pct"], 0.1)
+        data["bn_spot_trade"][0]["time"] = int((t - 7) * 1000)
+        stale = collector._spot_quotes(data, timings, t)
+        self.assertIsNone(stale["coinbase_premium_pct"])
+        self.assertAlmostEqual(stale["perp_spot_basis_pct"], 0.1)
+        data["bn_spot_trade"][0]["time"] = int(t * 1000)
+        del data["cb_usdt"]
+        self.assertAlmostEqual(collector._spot_quotes(data, timings, t)["coinbase_premium_pct"], -0.2)
+        del data["cb_tk"]["time"]
+        self.assertIsNone(collector._spot_quotes(data, timings, t)["coinbase_premium_pct"])
+        self.assertIsNone(state.cb_premium_avg(4, t - 10))
+
+    def test_cb_report_keeps_legacy_premium_out_of_coinglass_series(self) -> None:
+        t = 1_700_000_040
+        db = db_mod.Database(":memory:")
+        try:
+            db.upsert_metric_1m({"minute_ts": t - 120, "coinbase_premium_usd_pct": 0.25})
+            db.upsert_metric_1m({"minute_ts": t - 60, "coinbase_premium_cg_pct": -0.2})
+            report = az._aggregate_window_metrics(col.MarketState(), db, t - 180, t)
+            self.assertAlmostEqual(report["cb_prem_avg"], -0.2)
+        finally:
+            db.close()
+
+    def test_disconnection_marks_coverage_and_trade_id_gap_is_not_zero_flow(self) -> None:
+        state = col.MarketState()
+        health = state.feed_health
+        db = db_mod.Database(":memory:")
+        try:
+            health.ready("okx", 100)
+            health.seen("okx", 110, 109.5, liquidation=True)
+            health.checkpoint(db, 120)
+            health.down("okx", 125)
+            health.ready("okx", 135)
+            health.checkpoint(db, 150)
+            self.assertAlmostEqual(db.feed_coverage(100, 150)["okx"], 0.8)
+            self.assertEqual(health.snapshot()["okx"]["last_liquidation_at"], 110)
+        finally:
+            db.close()
+        tape = state.trade_tapes["SPOT"]
+        for trade_id, second, maker_buy in ((1, 100, True), (2, 101, False), (3, 105, True)):
+            message = {"e": "aggTrade", "a": trade_id, "s": "BTCUSDT", "T": second * 1000,
+                       "p": "60000", "q": "1", "m": maker_buy}
+            col.handle_ws_message(json.dumps(message), "SPOT", state, self.fail, name="trade_spot")
+        complete = tape.window(100, 105)
+        self.assertTrue(complete["complete"])
+        self.assertEqual(complete["buy_usdt"], 60_000)
+        self.assertEqual(complete["sell_usdt"], 60_000)
+        tape.add({"a": 5, "s": "BTCUSDT", "T": 106_000, "p": "60000", "q": "1", "m": False})
+        self.assertEqual(tape.window(101, 106), {"start_ts": 101, "end_ts": 106, "complete": False})
+
+    def test_trade_flow_is_saved_for_trigger_close_and_followup(self) -> None:
+        t = 1_700_000_040
+        state = col.MarketState()
+        db = db_mod.Database(":memory:")
+        try:
+            cfg = _make_cfg(":memory:")
+            cfg["schedule"]["sleep_window"] = "off"
+            det = az.BtcPulseDetector(cfg, db, state)
+            next_id = 0
+
+            def collect(start: int, stop: int) -> None:
+                nonlocal next_id
+                for second in range(start, stop):
+                    next_id += 1
+                    frame = {"a": next_id, "s": "BTCUSDT", "T": second * 1000,
+                             "p": 60_000 + next_id, "q": "0.1", "m": False}
+                    self.assertIsNotNone(state.trade_tapes["SPOT"].add(frame))
+                    self.assertIsNotNone(state.trade_tapes["USDT"].add({**frame, "m": True}))
+
+            collect(t - 62, t + 1)
+            det.on_liq(col.Liq(t, t, "BTCUSDT", "USDT", "LONG", 60_000, 30, 1_800_000))
+            det.tick(t)
+            event_id = det.event.id
+            close = t + 90
+            collect(t + 1, close + 1)
+            det.tick(close)
+            self.assertIsNone(det.event)
+            self.assertEqual(len(db.trade_flows()), 1)
+            # The pending window survives restoration from the database.
+            det = az.BtcPulseDetector(cfg, db, state)
+            collect(close + 1, close + 66)
+            det.tick(close + 65)
+            rows = db.trade_flows(event_id)
+            self.assertEqual([r["phase"] for r in rows], ["trigger", "close", "after"])
+            after = json.loads(rows[-1]["summary_json"])
+            self.assertTrue(after["SPOT"]["60"]["complete"])
+            self.assertGreater(after["SPOT"]["5"]["net_usdt"], 0)
+            self.assertLess(after["USDT"]["15"]["net_usdt"], 0)
+            self.assertEqual(db.trade_flows(), [])
+        finally:
+            db.close()
+
+
 class TestBedtimeAndMorningReports(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -303,6 +629,16 @@ class TestBedtimeAndMorningReports(unittest.TestCase):
     def tearDown(self) -> None:
         self.db.close()
         self.tmp.cleanup()
+
+    def test_reports_mark_missing_market_data(self) -> None:
+        now = _ts_utc8(2026, 11, 25, 7)
+        state = col.MarketState()
+        bedtime = az.build_bedtime_checkup(state, self.db, self.cfg, now_ts=now)
+        morning = az.build_morning_report(state, self.db, self.cfg, now_ts=now)
+        self.assertEqual(bedtime["risk_level"], "insufficient")
+        self.assertEqual(morning["regime"], "insufficient")
+        self.assertEqual(bedtime["spot_coverage"], 0.0)
+        self.assertIn("分钟样本覆盖", tg.msg_morning_report(morning))
 
     def test_bedtime_checkup_high_tree_risk(self) -> None:
         now = _ts_utc8(2026, 11, 25, 1, 0)
@@ -368,6 +704,13 @@ class TestBedtimeAndMorningReports(unittest.TestCase):
             for m in range(cur_min - 359, cur_min + 1):
                 st3.klines.upsert("SPOT", col.Bar1m(m, 61000, 61100, 60950, 61020, 500_000.0, 250_000.0, 0.0))
                 st3.klines.upsert("USDT", col.Bar1m(m, 61000, 61100, 60950, 61020, 800_000.0, 400_000.0, 0.0))
+            rep3 = az.build_morning_report(st3, db_empty, self.cfg, hours=6.0, now_ts=now)
+            self.assertEqual(rep3["regime"], "insufficient")
+            self.assertEqual(rep3["feed_coverage"]["Binance"], 0)
+            db_empty.save_feed_intervals(
+                (source, now - 6 * 3600, now - 1)
+                for source in ("fstream", "dstream", "bybit_lin", "bybit_inv", "okx")
+            )
             rep3 = az.build_morning_report(st3, db_empty, self.cfg, hours=6.0, now_ts=now)
             self.assertEqual(rep3["regime"], "quiet_chop")
         finally:
@@ -444,6 +787,37 @@ class TestTelegramCommandsAndHygiene(unittest.TestCase):
         self.db.close()
         self.tmp.cleanup()
 
+    def test_retest_uses_existing_telegram_commands(self) -> None:
+        now = _ts_utc8(2026, 11, 25, 14, 0)
+        cfg = _make_cfg(self.db.path)
+        cfg["scoring"]["retest_minutes"] = 12
+        det = az.BtcPulseDetector(cfg, self.db, col.MarketState())
+
+        def command(text: str) -> str:
+            return tg.handle_telegram_command(det, text, "123", now=now)
+
+        self.assertNotIn("retest", [c["command"] for c in tg.BOT_COMMANDS])
+        self.assertIn("/set retest 15", command("/help"))
+        self.assertIn("收口复测: 12m", command("/status"))
+        initial = det.get_params()
+        self.assertIn("须在", command("/set retest 61"))
+        self.assertIn("整数", command("/set retest 1.5"))
+        self.assertEqual(det.get_params(), initial)
+        self.assertIn("关闭", command("/set retest 0"))
+        self.assertEqual(det.get_params(), {**initial, "retest_minutes": 0})
+        self.assertIn("收口复测: 关闭", command("/status"))
+        self.assertIn("15m", command("/set retest 15"))
+        det.on_liq(col.Liq(now, now, "BTCUSDT", "USDT", "LONG", 60_000, 30, 1_800_000))
+        det.tick(now)
+        ev = det.event
+        self.assertIsNotNone(ev)
+        det.tick(now + 90)
+        retest = ev.analysis["retest"]
+        self.assertEqual(retest["deadline_ts"] - retest["start_ts"], 15 * 60)
+        self.assertIn("12m", command("/reset retest"))
+        self.assertEqual(det.get_params(), initial)
+        self.assertNotIn("param.retest_minutes", self.db.get_settings("param."))
+
     def test_commands_set_reset_check_night_events(self) -> None:
         now = _ts_utc8(2026, 11, 25, 14, 0)
         self.assertIn("readme", [c["command"] for c in tg.BOT_COMMANDS])
@@ -516,6 +890,8 @@ class TestTelegramCommandsAndHygiene(unittest.TestCase):
             self.assertNotIn(b"\r", raw, f"{sh} contains CRLF!")
 
         for yml in ("config.example.yaml", "config.yaml"):
+            if yml == "config.yaml" and not (ROOT / yml).exists():
+                continue
             text = (ROOT / yml).read_text(encoding="utf-8")
             parsed = cfg_mod._mini_yaml(text)
             self.assertIn("source", parsed)
@@ -593,6 +969,27 @@ class TestMultiExchangeAndSafetyNet(unittest.TestCase):
         self.assertEqual(res_inv[0].side, "SHORT")
         self.assertAlmostEqual(res_inv[0].notional_usd, 50_000.0, places=2)
         self.assertAlmostEqual(res_inv[0].qty_btc, 0.8, places=4)
+
+    def test_liquidation_parsing_does_not_replace_missing_fill_time(self) -> None:
+        now = 1_700_000_010.0
+        publish_time = int(now * 1000)
+        with mock.patch.object(col.time, "time", return_value=now):
+            binance = col.parse_btc_force_order({
+                "e": "forceOrder", "E": publish_time,
+                "o": {"s": "BTCUSDT", "S": "BUY", "ap": "60000", "z": "1"},
+            })
+            bybit = col.parse_bybit_liquidations({
+                "topic": "allLiquidation.BTCUSDT", "ts": publish_time,
+                "data": [{"s": "BTCUSDT", "S": "Sell", "p": "60000", "v": "1", "T": "nan"}],
+            })[0]
+            okx = col.parse_okx_liquidations({
+                "arg": {"channel": "liquidation-orders"},
+                "data": [{"instId": "BTC-USDT-SWAP", "ts": publish_time,
+                          "details": [{"posSide": "short", "bkPx": "60000", "sz": "1"}]}],
+            })[0]
+        for liq in (binance, bybit, okx):
+            self.assertEqual(liq.arrival, now)
+            self.assertEqual(col.liquidation_time_issue(liq.ts, liq.arrival, 60), "missing_event_time")
 
     def test_parse_okx_swap_contracts(self) -> None:
         okx_msg = {
@@ -815,6 +1212,7 @@ class TestMultiExchangeAndSafetyNet(unittest.TestCase):
     def test_multi_exchange_exhaustion_and_status_safety_line(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _make_cfg(str(Path(tmp) / "test.db"))
+            cfg["schedule"]["sleep_window"] = "off"
             db = db_mod.Database(cfg["storage"]["path"])
             st = col.MarketState()
             collector = col.MarketCollector(cfg, st)
@@ -860,11 +1258,11 @@ class TestMultiExchangeAndSafetyNet(unittest.TestCase):
                     col.Liq(t0 + 4, t0 + 4, "BTC-USDT-SWAP", "USDT", "LONG", 59_990, 8.0, 480_000, exchange="okx"),
                 ):
                     det.on_liq(liq)
-                det.tick(t0 + 5.0)
+                det.tick(now)
                 self.assertIsNotNone(det.event)
                 res = det.event.analysis
                 self.assertEqual(res["n_exchanges"], 3)
-                self.assertEqual(res["resonance_tag"], "🌐 三所共振")
+                self.assertEqual(res["resonance_tag"], "观测到 3 所 · Binance 占 45%")
                 self.assertGreaterEqual(res["score"], 65.0)
 
                 status_txt = tg.msg_status(det, st, now=now)
@@ -873,7 +1271,11 @@ class TestMultiExchangeAndSafetyNet(unittest.TestCase):
                 self.assertIn("安全护盾", status_txt)
                 open_txt = tg.msg_event_open(det.event, det.window_s)
                 self.assertIn("分所爆仓", open_txt)
-                self.assertIn("三所共振", open_txt)
+                self.assertIn("观测到 3 所", open_txt)
+                self.assertIn("交易所事件时间顺序", open_txt)
+                self.assertIn("VPS 接收时间顺序", open_txt)
+                self.assertIn("净买", open_txt)
+                self.assertIn("净卖", open_txt)
                 self.assertIn("参考磁力带", open_txt)
                 self.assertIn("前兆", open_txt)
                 self.assertIn("precursor", res)

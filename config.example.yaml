@@ -6,6 +6,9 @@ source:
   fstream_ws_url: "wss://fstream.binance.com/market/stream?streams=btcusdt@forceOrder/btcusdc@forceOrder/btcusdt@kline_1m/btcusdc@kline_1m"
   dstream_ws_url: "wss://dstream.binance.com/market/stream?streams=btcusd_perp@forceOrder/btcusd_perp@kline_1m"
   spot_ws_url: "wss://stream.binance.com:443/ws/btcusdt@kline_1m"
+  trade_flow_enabled: true           # 只记录事件附近的秒级成交摘要，供离线回放
+  spot_trade_ws_url: "wss://stream.binance.com:443/ws/btcusdt@aggTrade"
+  perp_trade_ws_url: "wss://fstream.binance.com/market/ws/btcusdt@aggTrade"
   fapi_rest_url: "https://fapi.binance.com"
   dapi_rest_url: "https://dapi.binance.com"
   spot_rest_url: "https://api.binance.com"
@@ -42,7 +45,7 @@ safety:
   enable_singleton_lock: true       # 单实例文件锁，防止误开多个 btctrace 叠加请求
 
 detection:
-  window_seconds: 60                # 滑动视窗长度（秒）
+  window_seconds: 60                # 按交易所事件时间滚动；晚到超过此秒数的强平仅留作排查
   min_total_usd: 1_500_000          # 日间三所合并（BN+BB+OKX）60s 最小强平触发金额
   night_multiplier: 3.0             # 睡眠时段门槛倍率（默认 01:30-07:00 为 $4.5M）
   min_active_seconds: 8             # 脉冲密度触发：视窗内至少 N 个不同秒出现强平（且金额>=0.5x阈值），0=关闭
@@ -75,6 +78,7 @@ scoring:
   magnet_min_side_usd: 200_000      # 单侧历史强平合计低於此值则该侧磁力带显示「数据不足」
   precursor_lookback_minutes: 10.0  # 触发前兆回看分钟数（脉冲开仓前暖机窗）
   precursor_liq_ref_usd: 500_000    # 前兆窗内累计强平达此金额视为强平预热满分
+  retest_minutes: 10               # 收口后观察的完整分钟数，0 关闭
 
 storage:
   path: btctrace.db

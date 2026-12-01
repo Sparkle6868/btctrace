@@ -34,6 +34,9 @@ CREATE TABLE IF NOT EXISTS btc_metrics_1m (
     minute_ts            INTEGER PRIMARY KEY,   -- Unix 秒（对齐 60s 整分）
     spot_close           REAL,
     usdt_mark            REAL,
+    usdt_close           REAL,
+    usdt_high            REAL,
+    usdt_low             REAL,
     usdt_index           REAL,
     coinm_mark           REAL,
     usdt_basis_pct       REAL,
@@ -106,7 +109,8 @@ CREATE TABLE IF NOT EXISTS event_timeline (
     price        REAL NOT NULL,
     qty_btc      REAL NOT NULL,
     notional_usd REAL NOT NULL,
-    exchange     TEXT NOT NULL DEFAULT 'binance'
+    exchange     TEXT NOT NULL DEFAULT 'binance',
+    arrival      REAL
 );
 CREATE INDEX IF NOT EXISTS idx_tl_event ON event_timeline(event_id, ts);
 
@@ -115,14 +119,32 @@ CREATE TABLE IF NOT EXISTS settings (
     value      TEXT NOT NULL,
     updated_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS feed_intervals (
+    source TEXT NOT NULL,
+    start_ts REAL NOT NULL,
+    end_ts REAL NOT NULL,
+    PRIMARY KEY (source, start_ts)
+);
+CREATE INDEX IF NOT EXISTS idx_feed_intervals_end ON feed_intervals(end_ts);
+
+CREATE TABLE IF NOT EXISTS event_trade_flow (
+    event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    phase TEXT NOT NULL,
+    anchor_ts INTEGER NOT NULL,
+    summary_json TEXT,
+    PRIMARY KEY (event_id, phase)
+);
 """
 
 _MIGRATIONS: dict[str, list[tuple[str, str]]] = {
     "liquidations": [
         ("exchange", "TEXT NOT NULL DEFAULT 'binance'"),
+        ("arrival", "REAL"),
     ],
     "event_timeline": [
         ("exchange", "TEXT NOT NULL DEFAULT 'binance'"),
+        ("arrival", "REAL"),
     ],
     "events": [
         ("binance_usd", "REAL DEFAULT 0"),
@@ -131,6 +153,11 @@ _MIGRATIONS: dict[str, list[tuple[str, str]]] = {
         ("n_exchanges", "INTEGER DEFAULT 1"),
     ],
     "btc_metrics_1m": [
+        ("coinbase_premium_cg_pct", "REAL"),
+        ("coinbase_premium_usd_pct", "REAL"),
+        ("usdt_close", "REAL"),
+        ("usdt_high", "REAL"),
+        ("usdt_low", "REAL"),
         ("oi_bybit_btc", "REAL"),
         ("oi_okx_btc", "REAL"),
         ("oi_global_btc", "REAL"),
@@ -144,12 +171,14 @@ _MIGRATIONS: dict[str, list[tuple[str, str]]] = {
 METRIC_COLS = (
     "minute_ts",
     "spot_close", "usdt_mark", "usdt_index", "coinm_mark",
+    "usdt_close", "usdt_high", "usdt_low",
     "usdt_basis_pct", "coinm_basis_pct", "usdt_funding_pct", "coinm_funding_pct",
     "oi_usdt_btc", "oi_usdc_btc", "oi_coinm_btc", "oi_total_btc",
     "spot_vol_usd", "spot_delta_usd", "perp_vol_usd", "perp_delta_usd",
     "top_ls_usdt", "global_ls_usdt", "top_ls_coinm", "global_ls_coinm",
     "oi_bybit_btc", "oi_okx_btc", "oi_global_btc",
-    "bybit_funding_pct", "okx_funding_pct", "coinbase_price", "coinbase_premium_pct",
+    "bybit_funding_pct", "okx_funding_pct", "coinbase_price", "coinbase_premium_pct", "coinbase_premium_usd_pct",
+    "coinbase_premium_cg_pct",
 )
 
 _METRIC_UPSERT_SQL = (
@@ -198,17 +227,17 @@ class Database:
 
     # ---------------------------------------------------------------- writes
     def insert_liquidations(self, rows: Iterable[Sequence]) -> None:
-        """rows: (ts, symbol, market, side, price, qty_btc, notional_usd[, exchange])"""
+        """rows: (ts, symbol, market, side, price, qty_btc, notional_usd[, exchange[, arrival]])"""
         norm = [
-            tuple(r) if len(r) >= 8 else (*r, "binance")
+            tuple(r) if len(r) >= 9 else (*r, None) if len(r) == 8 else (*r, "binance", None)
             for r in rows
         ]
         if not norm:
             return
         with self._lock, self.conn:
             self.conn.executemany(
-                "INSERT INTO liquidations(ts, symbol, market, side, price, qty_btc, notional_usd, exchange) "
-                "VALUES (?,?,?,?,?,?,?,?)",
+                "INSERT INTO liquidations(ts, symbol, market, side, price, qty_btc, notional_usd, exchange, arrival) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
                 norm,
             )
 
@@ -235,17 +264,17 @@ class Database:
             self.conn.execute(sql, row)
 
     def add_timeline(self, rows: Iterable[Sequence]) -> None:
-        """rows: (event_id, ts, symbol, market, side, price, qty_btc, notional_usd[, exchange])"""
+        """rows: (event_id, ts, symbol, market, side, price, qty_btc, notional_usd[, exchange[, arrival]])"""
         norm = [
-            tuple(r) if len(r) >= 9 else (*r, "binance")
+            tuple(r) if len(r) >= 10 else (*r, None) if len(r) == 9 else (*r, "binance", None)
             for r in rows
         ]
         if not norm:
             return
         with self._lock, self.conn:
             self.conn.executemany(
-                "INSERT INTO event_timeline(event_id, ts, symbol, market, side, price, qty_btc, notional_usd, exchange) "
-                "VALUES (?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO event_timeline(event_id, ts, symbol, market, side, price, qty_btc, notional_usd, exchange, arrival) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
                 norm,
             )
 
@@ -265,6 +294,7 @@ class Database:
             with self.conn:
                 self.conn.execute("DELETE FROM liquidations WHERE ts < ?", (cutoff,))
                 self.conn.execute("DELETE FROM btc_metrics_1m WHERE minute_ts < ?", (int(cutoff),))
+                self.conn.execute("DELETE FROM feed_intervals WHERE end_ts < ?", (cutoff,))
                 self.conn.execute(
                     "DELETE FROM events WHERE COALESCE(ended_at, started_at) < ?", (cutoff,)
                 )
@@ -297,6 +327,55 @@ class Database:
         with self._lock:
             return self.conn.execute(
                 "SELECT * FROM event_timeline WHERE event_id=? ORDER BY ts", (event_id,)
+            ).fetchall()
+
+    def pending_retests(self) -> list[sqlite3.Row]:
+        with self._lock:
+            return self.conn.execute(
+                "SELECT id, is_night_mode, analysis_json FROM events "
+                "WHERE status='closed' AND CASE WHEN json_valid(analysis_json) "
+                "THEN json_extract(analysis_json, '$.retest.status') = 'pending' ELSE 0 END",
+            ).fetchall()
+
+    def update_event_analysis(self, event_id: str, analysis_json: str) -> None:
+        with self._lock, self.conn:
+            self.conn.execute("UPDATE events SET analysis_json=? WHERE id=?", (analysis_json, event_id))
+
+    def save_feed_intervals(self, rows: Iterable[Sequence]) -> None:
+        with self._lock, self.conn:
+            self.conn.executemany(
+                "INSERT INTO feed_intervals(source, start_ts, end_ts) VALUES(?,?,?) "
+                "ON CONFLICT(source, start_ts) DO UPDATE SET end_ts=MAX(end_ts,excluded.end_ts)",
+                rows,
+            )
+
+    def feed_coverage(self, start: float, end: float) -> dict[str, float]:
+        if end <= start:
+            return {}
+        with self._lock:
+            return dict(self.conn.execute(
+                "SELECT source, MIN(1.0, SUM(MIN(end_ts,?)-MAX(start_ts,?))/(? - ?)) "
+                "FROM feed_intervals WHERE start_ts < ? AND end_ts > ? GROUP BY source",
+                (end, start, end, start, end, start),
+            ).fetchall())
+
+    def save_trade_flow(self, event_id: str, phase: str, anchor: int, summary_json: str | None) -> None:
+        with self._lock, self.conn:
+            self.conn.execute(
+                "INSERT INTO event_trade_flow(event_id,phase,anchor_ts,summary_json) "
+                "SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM events WHERE id=?) "
+                "ON CONFLICT(event_id,phase) DO UPDATE SET summary_json=excluded.summary_json",
+                (event_id, phase, anchor, summary_json, event_id),
+            )
+
+    def trade_flows(self, event_id: str | None = None) -> list[sqlite3.Row]:
+        with self._lock:
+            if event_id is None:
+                return self.conn.execute(
+                    "SELECT * FROM event_trade_flow WHERE summary_json IS NULL ORDER BY anchor_ts"
+                ).fetchall()
+            return self.conn.execute(
+                "SELECT * FROM event_trade_flow WHERE event_id=? ORDER BY anchor_ts, phase", (event_id,)
             ).fetchall()
 
     def get_metrics_range(self, start_ts: float, end_ts: float) -> list[sqlite3.Row]:

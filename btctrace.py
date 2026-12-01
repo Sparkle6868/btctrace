@@ -30,9 +30,10 @@ from analyzer import (
     build_bedtime_checkup,
     build_morning_report,
     compute_price_cluster,
+    event_retest_label,
 )
 from collector import Bar1m, Liq, MarketCollector, MarketState
-from config import fmt_usd, load_config, local_dt, parse_hhmm
+from config import fmt_net_usd, fmt_usd, load_config, local_dt, parse_hhmm
 from database import Database
 from telegram_bot import (
     TelegramCommandPoller,
@@ -215,7 +216,10 @@ def _seed_simulation_state(state: MarketState, now: float) -> None:
         state.global_ls_usdt = 0.92
         state.top_ls_usdt = 1.65
 
-    state.record_cb_premium(now, 60_208.0, 60_180.0)
+    premium = state.record_cb_premium(now, 60_208.0, 60_180.0)
+    state.record_quotes(now, {"usdt_basis_pct": state.usdt_basis_pct,
+                              "usdt_funding_pct": state.usdt_funding_pct,
+                              "coinbase_premium_pct": premium})
 
     cur_min = int(now // 60)
     for offset in range(-10, 2):
@@ -292,15 +296,16 @@ async def ticker(
                     await loop.run_in_executor(None, collector.poll_ls)
                 except Exception:
                     log.debug("scheduled pre-report poll failed")
+                report_ts = time.time()
                 for slot in due:
                     if slot == "bedtime":
-                        rep = build_bedtime_checkup(det.state, db, det.cfg, now_ts=now)
+                        rep = build_bedtime_checkup(det.state, db, det.cfg, now_ts=report_ts)
                         txt = msg_bedtime_checkup(rep, tz_offset_hours=det.tz_offset, is_auto=True)
                         log.info("🌙 sending scheduled bedtime checkup (score=%.1f)", rep["fragility_score"])
                         if notifier:
                             notifier.send(txt)
                     elif slot == "morning":
-                        rep = build_morning_report(det.state, db, det.cfg, hours=det.lookback_hours, now_ts=now)
+                        rep = build_morning_report(det.state, db, det.cfg, hours=det.lookback_hours, now_ts=report_ts)
                         txt = msg_morning_report(rep, tz_offset_hours=det.tz_offset, is_auto=True)
                         log.info("☀️ sending scheduled morning report (regime=%s)", rep["regime"])
                         if notifier:
@@ -312,8 +317,9 @@ async def ticker(
             saf = collector.safety_summary(now)
             oi_disp = det.state.oi_global_btc if det.state.oi_global_btc is not None else (det.state.oi_total_btc or 0.0)
             log.info(
-                "heartbeat: liqs=%d  window=%s (%ds active)  oi=%.0f BTC  cb=%.3f%%  safety=%s(trips=%d)  cpu=%.1f%%  mem=%.1fMB  event=%s",
+                "heartbeat: liqs=%d  excluded=%s  window=%s (%ds active)  oi=%.0f BTC  cb=%.3f%%  safety=%s(trips=%d)  cpu=%.1f%%  mem=%.1fMB  event=%s",
                 det.msg_count,
+                ",".join(f"{exchange}/{issue}:{count}" for (exchange, issue), count in sorted(det.rejected_liqs.items())) or "0",
                 fmt_usd(det.window.total),
                 det.window.active_seconds,
                 oi_disp,
@@ -349,7 +355,7 @@ async def run(cfg: dict, simulate: bool) -> None:
                 log.exception("failed to send circuit-trip safety alert")
 
     collector = MarketCollector(cfg, state, on_circuit_trip=None if simulate else _on_circuit_trip)
-    base_cfg = {"detection": dict(cfg["detection"]), "schedule": dict(cfg["schedule"])}
+    base_cfg = {section: dict(cfg[section]) for section in ("detection", "schedule", "scoring")}
     det = BtcPulseDetector(
         cfg,
         db,
@@ -512,6 +518,12 @@ async def run(cfg: dict, simulate: bool) -> None:
                     collector.ws_okx_loop("okx", src["okx_ws_url"], det.on_liq)
                 )
             )
+        if src.get("trade_flow_enabled", True):
+            for name, url_key, venue in (("trade_spot", "spot_trade_ws_url", "SPOT"),
+                                         ("trade_perp", "perp_trade_ws_url", "USDT")):
+                tasks.append(asyncio.create_task(
+                    collector.ws_stream_loop(name, src[url_key], venue, det.on_liq)
+                ))
         tasks.append(asyncio.create_task(collector.rest_poll_loop(db)))
 
     try:
@@ -522,7 +534,6 @@ async def run(cfg: dict, simulate: bool) -> None:
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await det.drain()
         det.shutdown()
         if notifier:
             notifier.close()
@@ -591,8 +602,10 @@ def cmd_list_events(cfg: dict) -> None:
             return
         tz_h = float(cfg["schedule"].get("tz_offset_hours", 8.0))
         for r in rows:
-            dur = (r["ended_at"] or r["started_at"]) - r["started_at"]
-            t_loc = local_dt(r["started_at"], tz_h).strftime("%m-%d %H:%M")
+            times = (json.loads(r["analysis_json"] or "{}") or {}).get("event_times", {})
+            triggered, closed = times.get("trigger_ts"), times.get("close_ts")
+            dur = f"trigger-to-close={closed - triggered:.0f}s" if triggered is not None and closed is not None else "trigger-to-close=-"
+            t_loc = local_dt(triggered or r["started_at"], tz_h).strftime("%m-%d %H:%M")
             sc = f"{r['exhaustion_score']:4.0f}" if r["exhaustion_score"] is not None else "   -"
             cl = (
                 f"${r['cluster_low']:,.0f}~${r['cluster_high']:,.0f}"
@@ -601,7 +614,7 @@ def cmd_list_events(cfg: dict) -> None:
             )
             print(
                 f"{r['id']} ({t_loc})  {r['status']:<11}  side={r['dominant_side']:<5}  "
-                f"total={fmt_usd(r['total_usd'] or 0):>9}  score={sc} ({r['verdict'] or '-'})  cluster={cl}  dur={dur:.0f}s"
+                f"total={fmt_usd(r['total_usd'] or 0):>9}  score={sc} ({r['verdict'] or '-'})  cluster={cl}  {dur}"
             )
     finally:
         db.close()
@@ -653,9 +666,15 @@ def _print_replay(db: Database, ev, tl: list, max_rows: int, cfg: dict) -> None:
         return
 
     t0, t1 = tl[0]["ts"], tl[-1]["ts"]
+    analysis = json.loads(ev["analysis_json"]) if ev["analysis_json"] else {}
+    times = (analysis or {}).get("event_times", {})
+    triggered, closed = times.get("trigger_ts"), times.get("close_ts")
     print(f" Event        : {ev['id']}  [{ev['status']}]  trigger={ev['trigger_reason'] or '-'}  night={bool(ev['is_night_mode'])}")
-    print(f" Started      : {_ts_full(t0, tz_h)}")
-    print(f" Duration     : {t1 - t0:.1f}s")
+    print(f" First exchange timestamp : {_ts_full(t0, tz_h)}")
+    if triggered is not None and closed is not None:
+        print(f" Trigger to close         : {closed - triggered:.1f}s")
+    if times.get("analysis_anchor_ts") is None:
+        print(f" Legacy exchange timestamp span : {t1 - t0:.1f}s")
     print(f" Total        : {fmt_usd(total)}  ({ev['n_liquidations']} liqs, {ev['active_seconds']} active secs)")
     print(f" Peak Window  : {fmt_usd(ev['peak_window_usd'] or 0)}  (trigger {fmt_usd(ev['trigger_total_usd'] or 0)})")
     print(f" Long / Short : {long_pct:.0f}% / {100 - long_pct:.0f}%")
@@ -668,21 +687,53 @@ def _print_replay(db: Database, ev, tl: list, max_rows: int, cfg: dict) -> None:
         print(f" Liq Cluster  : ${ev['cluster_low']:,.0f} ~ ${ev['cluster_high']:,.0f}  "
               f"({fmt_usd(ev['cluster_usd'] or 0)}, {ev['cluster_share_pct'] or 0:.0f}% of total)")
 
-    analysis = json.loads(ev["analysis_json"]) if ev["analysis_json"] else {}
     if analysis:
         print("\n── Exhaustion Analysis ─────────────────────────────────────────────────")
         print(f" Verdict      : {analysis.get('badge')}  (score {analysis.get('score')}/100)  {analysis.get('resonance_tag') or ''}")
+        if analysis.get("rules"):
+            print(f" Rules        : v{analysis['rules']['version']}")
         dims = analysis.get("dims") or {}
         print(f" Dimensions   : ΔOI={dims.get('oi')}/35  Flow&Basis={dims.get('flow_basis')}/30  "
               f"Quality={dims.get('liq_quality')}/20  Crowding={dims.get('crowding')}/15")
+        oi = analysis.get("oi_evidence")
         if analysis.get("oi_change_btc") is not None:
-            print(f" ΔOI (15m)    : {analysis['oi_change_btc']:+,.0f} BTC ({analysis['oi_change_pct']:+.2f}%)")
+            print(f" ΔOI          : {analysis['oi_change_btc']:+,.0f} BTC ({analysis['oi_change_pct']:+.2f}%)")
+        if oi is not None:
+            if oi["markets"]:
+                print(f" OI Samples   : {_ts_ms(oi['start_ts'], tz_h)} → {_ts_ms(oi['end_ts'], tz_h)}")
+                for market in oi["markets"]:
+                    native = ""
+                    if market.get("unit"):
+                        native = f" · {market['start_native']:,.2f} → {market['end_native']:,.2f} {market['unit']}"
+                    print(f"   {market['exchange']:8} {market['symbol']:14} {market['change_pct']:+.2f}%" + native)
+            else:
+                print(" ΔOI          : 缺少及时、同合约的起止样本")
+        open_snap = analysis.get("open_snapshot") or {}
+        if open_snap.get("sampled_at") is not None and open_snap["sampled_at"] != analysis.get("sampled_at"):
+            print(f" Open Snapshot: {_ts_ms(open_snap['sampled_at'], tz_h)}  {open_snap['badge']}  {open_snap['score']}/100")
         if analysis.get("cb_premium_pct") is not None:
-            print(f" CB Premium   : {analysis['cb_premium_pct']:+.3f}%")
-        print(f" 5m CVD       : Spot {fmt_usd(analysis.get('spot_delta_5m') or 0)}  |  Perp {fmt_usd(analysis.get('perp_delta_5m') or 0)}")
+            basis_label = " (CoinGlass 口径)" if analysis.get("cb_premium_basis") else ""
+            print(f" CB Premium   : {analysis['cb_premium_pct']:+.3f}%{basis_label}")
+        if analysis.get("coinbase_premium_raw_pct") is not None:
+            fx = analysis.get("usdt_usd_mid")
+            print(f" CB Raw Spread: {analysis['coinbase_premium_raw_pct']:+.3f}% (USD/USDT)"
+                  + (f"  USDT/USD {fx:.5f}" if fx is not None else "  USDT/USD 缺样"))
+        if analysis.get("perp_spot_basis_pct") is not None:
+            print(f" Perp / Spot  : {analysis['perp_spot_basis_pct']:+.3f}%")
+        flows = [fmt_net_usd(analysis.get(key)) for key in ("spot_delta_5m", "perp_delta_5m")]
+        print(f" 5m CVD       : Spot {flows[0]}  |  Perp {flows[1]}")
         pre = analysis.get("precursor") or {}
-        if pre.get("score") is not None:
-            print(f" Precursor    : {pre['score']:.2f} ({pre.get('label') or '-'})  {pre.get('hint') or ''}")
+        if pre:
+            score = f"{pre['score']:.2f}" if pre.get("score") is not None else "不可评估"
+            print(f" Precursor    : {score}  {pre.get('label') or ''}  {pre.get('hint') or ''}")
+            if pre.get("start_ts") is not None:
+                print(f"               {_ts_ms(pre['start_ts'], tz_h)} → {_ts_ms(pre['end_ts'], tz_h)}")
+        for candidate in pre.get("candidates", []):
+            bits = [f"{name} {candidate[key]:+.3f}%" for name, key in (
+                ("Price", "price_pct"), ("OI", "oi_pct"), ("Funding", "funding_pct"),
+            ) if candidate.get(key) is not None]
+            score = "样本不足" if candidate["score"] is None else f"{candidate['score']:.2f}"
+            print(f"   {candidate['exchange']:8} {candidate['symbol']:14} {score}  {' · '.join(bits)}")
         mags = analysis.get("magnets") or {}
         up = mags.get("upper_short") or {}
         lo = mags.get("lower_long") or {}
@@ -702,7 +753,36 @@ def _print_replay(db: Database, ev, tl: list, max_rows: int, cfg: dict) -> None:
                 print(f"               {fq['note']}")
         print(f" Advice       : {analysis.get('advice')}")
 
-    cluster = compute_price_cluster(tl, float(cfg["detection"].get("cluster_bin_usd", 50.0)))
+        for key, label in (("first_liquidation_ts", "First Liq"), ("trigger_ts", "Triggered"),
+                           ("last_liquidation_ts", "Last Liq"), ("close_ts", "Closed"),
+                           ("analysis_anchor_ts", "Analysis anchor")):
+            if times.get(key) is not None:
+                print(f" {label:13}: {_ts_ms(times[key], tz_h)}")
+        spread = analysis.get("spread") or []
+        if spread:
+            print("\n── Market Spread ───────────────────────────────────────────────────────")
+            print(" Exchange  Contract      First event     First received  Delay     Share      Notional")
+            for market in spread:
+                first = _ts_ms(market["first_ts"], tz_h)
+                received = _ts_ms(market["first_arrival"], tz_h)
+                print(f" {market['exchange']:9} {market['symbol']:13} {first:15} {received:15} "
+                      f"+{market['lead_seconds']:>5.2f}s {market['share']:>7.1%} {fmt_usd(market['usd']):>11}")
+        retest = analysis.get("retest")
+        if retest:
+            label = event_retest_label(retest)
+            print(f" Retest       : {label}  {retest.get('market') or retest.get('reason', '')}")
+            if retest.get("extreme") is not None:
+                print(f"               {retest['cluster_low']:,.2f} ~ {retest['cluster_high']:,.2f}"
+                      f"  extreme {retest['extreme']:,.2f} USD")
+            if retest.get("result_ts") is not None:
+                print(f"               {_ts_ms(retest['result_ts'], tz_h)} · {len(retest.get('bars', []))} bars")
+            if retest.get("start_ts") is not None:
+                _print_post_close_outcomes(db, retest)
+
+    bin_usd = ((analysis.get("rules") or {}).get("detection") or {}).get(
+        "cluster_bin_usd", cfg["detection"].get("cluster_bin_usd", 50.0)
+    )
+    cluster = compute_price_cluster(tl, float(bin_usd))
     if cluster["top_bins"]:
         print("\n── Top Liquidation Price Bins ──────────────────────────────────────────")
         mx = max(b["usd"] for b in cluster["top_bins"]) or 1.0
@@ -736,7 +816,59 @@ def _print_replay(db: Database, ev, tl: list, max_rows: int, cfg: dict) -> None:
         print("  raw table has no rows in this range (store_all_liquidations off, or purged)")
     else:
         print(f"  timeline: {len(tl)} rows / {fmt_usd(tl_sum)}   raw: {cnt} rows / {fmt_usd(raw_sum)}")
+    _print_trade_flow(db, ev["id"], tz_h)
     print("═" * W)
+
+
+def _print_trade_flow(db: Database, event_id: str, tz_h: float) -> None:
+    rows = db.trade_flows(event_id)
+    if not rows:
+        return
+    print("\n── Binance BTCUSDT · 秒级成交流 ─────────────────────────────────────")
+    phases = {"trigger": "触发前", "close": "收口前", "after": "收口后"}
+    for row in rows:
+        label = phases[row["phase"]]
+        print(f" {label} {_ts_ms(row['anchor_ts'], tz_h)}"
+              + (" · 等待样本" if row["summary_json"] is None else ""))
+        if row["summary_json"] is None:
+            continue
+        summary = json.loads(row["summary_json"])
+        for key, market in (("SPOT", "现货"), ("USDT", "永续")):
+            compact = []
+            for seconds, win in summary[key].items():
+                if not win["complete"]:
+                    compact.append(f"{seconds}s 缺样")
+                    continue
+                move = win["move_bps"]
+                move_label = f"{move:+.1f}bp" if move is not None else "无成交"
+                amount = f"{win['net_usdt']:+,.0f} USDT"
+                net_share = f" ({win['imbalance']:+.0%})" if win["imbalance"] is not None else ""
+                compact.append(f"{seconds}s {amount}{net_share} / {move_label}")
+            print(f"   {market} {' · '.join(compact)}")
+
+
+def _print_post_close_outcomes(db: Database, retest: dict) -> None:
+    """Report price outcomes over fully observed post-close windows."""
+    start = retest["start_ts"]
+    rows = db.get_metrics_range(start, start + 29 * 60)
+    short = retest["side"] == "SHORT"
+    field = "usdt_high" if short else "usdt_low"
+    ref = retest.get("reference_close")
+    print(" Post-close   : Binance BTCUSDT · 完整分钟")
+    for minutes in (5, 15, 30):
+        end = start + minutes * 60
+        prices = [row[field] for row in rows if row["minute_ts"] < end and row[field] is not None]
+        if len(prices) != minutes:
+            print(f"   {minutes:2}m  样本 {len(prices)}/{minutes}")
+            continue
+        worst = max(prices) if short else min(prices)
+        broke = worst > retest["extreme"] if short else worst < retest["extreme"]
+        if ref and ref > 0:
+            adverse = max(0.0, (worst - ref if short else ref - worst) / ref) * 100
+            adverse_label = f"{adverse:.2f}%"
+        else:
+            adverse_label = "缺收口参考价"
+        print(f"   {minutes:2}m  {'突破事件极值' if broke else '守住事件极值'} · 最大逆向波动 {adverse_label}")
 
 
 def cmd_test_telegram(cfg: dict) -> int:

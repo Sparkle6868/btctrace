@@ -12,23 +12,25 @@
 """
 from __future__ import annotations
 
-import asyncio
+import heapq
 import json
 import logging
 import math
 import time
-from collections import deque
+from collections import Counter, deque
 from typing import Sequence
 
-from collector import Liq, MarketCollector, MarketState
+from collector import Liq, MarketCollector, MarketState, liquidation_time_issue
 from config import (
     PARAM_SPEC_MAP,
+    fmt_net_usd,
     fmt_param_value,
     fmt_usd,
     is_in_time_window,
     parse_param_value,
 )
 from database import Database
+from market_feeds import liquidation_feeds, trade_windows
 
 log = logging.getLogger("btctrace")
 
@@ -118,9 +120,7 @@ def evaluate_exhaustion(
     event_summary: dict,
     state: MarketState,
     cfg: dict,
-    ref_oi_btc: float | None = None,
     now_ts: float | None = None,
-    ref_oi_tuple: tuple[float | None, float | None, float | None] | None = None,
 ) -> dict:
     now = time.time() if now_ts is None else now_ts
     sc = cfg.get("scoring", {})
@@ -146,29 +146,19 @@ def evaluate_exhaustion(
     active_s = int(event_summary.get("active_seconds") or 0)
     dominant = event_summary.get("dominant_side") or ("LONG" if long_usd >= short_usd else "SHORT")
 
+    quotes = state.quotes_at(now)
+    basis_pct = quotes.get("usdt_basis_pct")
+    if basis_pct is None:
+        basis_pct = quotes.get("coinm_basis_pct")
+    usdt_funding = quotes.get("usdt_funding_pct")
+    cb_prem = quotes.get("coinbase_premium_pct")
     with state._lock:
-        cur_oi = state.oi_global_btc if state.oi_global_btc is not None else state.oi_total_btc
-        usdt_basis = state.usdt_basis_pct
-        coinm_basis = state.coinm_basis_pct
-        usdt_funding = state.usdt_funding_pct
         global_ls = state.global_ls_usdt
         top_ls = state.top_ls_usdt
-        cb_prem = state.coinbase_premium_pct
-        cur_price = state.current_price()
 
-    basis_pct = usdt_basis if usdt_basis is not None else coinm_basis
-
-    # 1) 全网同口径 ΔOI 维度 (0~35)
-    started_at = float(event_summary.get("started_at") or now)
-    oi_start, oi_end, oi_change_btc, oi_change_pct = state.global_oi_delta(
-        started_at - 15 * 60,
-        ref_tuple=ref_oi_tuple,
-    )
-    if oi_change_pct is None and ref_oi_btc is not None and ref_oi_btc > 0 and cur_oi is not None:
-        oi_start = ref_oi_btc
-        oi_end = cur_oi
-        oi_change_btc = cur_oi - ref_oi_btc
-        oi_change_pct = (oi_change_btc / ref_oi_btc) * 100.0
+    started_at = float(event_summary.get("oi_anchor_at") or event_summary.get("started_at") or now)
+    oi = state.compare_contract_oi(started_at - 15 * 60, now)
+    oi_change_pct = oi["change_pct"]
 
     trend_warning = False
     dim_oi = 0.0
@@ -194,19 +184,19 @@ def evaluate_exhaustion(
         basis_score = 15.0 * _clamp01(overshoot / max(0.01, basis_full))
 
     spot_score = 0.0
-    spot_dump_warning = False
+    spot_flow_warning = False
     cb_dump_warning = False
     if flow_5m["spot_bars"] > 0:
         if dominant == "LONG":
             if spot_delta_5m > 0:
                 spot_score = 15.0 * max(_clamp01(spot_ratio / 0.12), _clamp01(spot_delta_5m / 2_000_000.0))
             elif spot_ratio <= -0.10 or spot_delta_5m <= -1_500_000.0:
-                spot_dump_warning = True
+                spot_flow_warning = True
         else:
             if spot_delta_5m < 0:
                 spot_score = 15.0 * max(_clamp01((-spot_ratio) / 0.12), _clamp01((-spot_delta_5m) / 2_000_000.0))
             elif spot_ratio >= 0.10 or spot_delta_5m >= 1_500_000.0:
-                spot_dump_warning = True
+                spot_flow_warning = True
 
     cb_bonus = 0.0
     if cb_prem is not None:
@@ -215,13 +205,13 @@ def evaluate_exhaustion(
                 cb_bonus = 5.0 * _clamp01(cb_prem / max(0.01, cb_bull))
             elif cb_prem <= cb_bear:
                 cb_dump_warning = True
-                spot_dump_warning = True
         else:
             if cb_prem < 0:
                 cb_bonus = 5.0 * _clamp01((-cb_prem) / max(0.01, abs(cb_bear)))
             elif cb_prem >= cb_bull * 1.5:
                 cb_dump_warning = True
-                spot_dump_warning = True
+
+    spot_dump_warning = spot_flow_warning or cb_dump_warning
 
     dim_flow_basis = min(30.0, basis_score + spot_score + cb_bonus)
 
@@ -260,30 +250,29 @@ def evaluate_exhaustion(
     else:
         score = round(min(100.0, max(0.0, raw_score)), 1)
 
-    if n_exchanges >= 3:
-        resonance_tag = "🌐 三所共振"
-    elif n_exchanges == 2:
-        resonance_tag = "🔀 双所联动"
-    else:
-        resonance_tag = "🎯 单所定点插针"
+    exchanges = {"Binance": bn_usd, "Bybit": bb_usd, "OKX": ox_usd}
+    resonance_tag = f"观测到 {n_exchanges} 所"
+    if total_usd > 0 and max(exchanges.values()) > 0:
+        venue = max(exchanges, key=exchanges.__getitem__)
+        resonance_tag += f" · {venue} 占 {exchanges[venue] / total_usd:.0%}"
 
     if trend_warning or (spot_dump_warning and score < 55.0):
         verdict = "trend_danger"
-        badge = "🔴 左侧禁区 · 增仓顺势浪"
-        if dominant == "LONG":
-            advice = (
-                "爆仓同时全网持仓量上升或现货/Coinbase 领跌，空头主动推进中，严禁盲目左侧接飞刀（偏右侧顺势 B）。"
-            )
-        else:
-            advice = "空单爆仓同时全网持仓增仓或美国现货追涨，属于真实突破轧空，勿轻易逆势摸顶。"
-    elif score >= 65.0:
+        evidence = []
+        if trend_warning:
+            evidence.append(f"同口径 OI 增加 {oi_change_pct:+.2f}%")
+        if spot_flow_warning:
+            evidence.append("Binance 现货净卖偏强" if dominant == "LONG" else "Binance 现货净买偏强")
+        if cb_dump_warning:
+            evidence.append(f"Coinbase 溢价 {cb_prem:+.3f}%")
+        if not trend_warning:
+            evidence.append("OI 缺样，增仓待确认" if oi_change_pct is None else "OI 未达到增仓阈值")
+        badge = "🔴 左侧禁区 · " + ("OI 增仓" if trend_warning else "现货同向")
+        advice = " · ".join(evidence)
+    elif score >= 65.0 and oi_change_pct is not None and oi_change_pct < 0:
         verdict = "reversal_watch"
         badge = "🟢 左侧关注 · 杠杆出清针"
-        extra_note = "（当前仅单一交易所集中爆仓，假突破插针概率更高）" if n_exchanges == 1 else ""
-        if dominant == "LONG":
-            advice = f"全网 OI 实质下降且存在现货承接/合约贴水，多头止损盘出清充分，可关注强平密集区企稳后的左侧博弈 (A){extra_note}。"
-        else:
-            advice = f"空头杠杆集中出清且现货未持续追高，可关注前高/强平密集区滞涨后的左侧回落机会 (A){extra_note}。"
+        advice = "可比 OI 回落且有其他出清证据，后续观察本次强平区是否守住。"
     else:
         verdict = "neutral"
         badge = "🟡 中性观察 · 分歧震荡针"
@@ -298,7 +287,7 @@ def evaluate_exhaustion(
     if cb_prem is not None:
         reasons.append(f"CB溢价 {cb_prem:+.3f}%")
     if flow_5m["spot_bars"] > 0:
-        reasons.append(f"现货5m净买 {fmt_usd(spot_delta_5m)}")
+        reasons.append(f"现货5m {fmt_net_usd(spot_delta_5m)}")
     if coinm_usd > 0:
         reasons.append(f"币本位占 {coinm_share * 100:.0f}%")
 
@@ -316,16 +305,26 @@ def evaluate_exhaustion(
         "trend_warning": trend_warning,
         "spot_dump_warning": spot_dump_warning,
         "cb_dump_warning": cb_dump_warning,
-        "price_now": cur_price,
-        "ref_oi_btc": oi_start,
-        "cur_oi_btc": oi_end if oi_end is not None else cur_oi,
-        "oi_change_btc": oi_change_btc,
+        "price_now": flow_5m["price_close"],
+        "usdt_price_close": flow_5m["usdt_price_close"],
+        "ref_oi_btc": oi["start_btc"],
+        "cur_oi_btc": oi["end_btc"],
+        "oi_change_btc": oi["change_btc"],
         "oi_change_pct": oi_change_pct,
+        "oi_evidence": oi,
+        "quote_sample_ts": quotes.get("sample_ts"),
+        "spot_quote_times": quotes.get("spot_quote_times"),
+        "cb_premium_basis": quotes.get("cb_premium_basis"),
+        "cb_trade_ts": quotes.get("cb_trade_ts"),
+        "bn_spot_trade_ts": quotes.get("bn_spot_trade_ts"),
+        "perp_spot_basis_pct": quotes.get("perp_spot_basis_pct"),
         "basis_pct": basis_pct,
         "cb_premium_pct": cb_prem,
         "funding_pct": usdt_funding,
-        "spot_delta_5m": spot_delta_5m,
-        "perp_delta_5m": perp_delta_5m,
+        "spot_delta_5m": spot_delta_5m if flow_5m["spot_bars"] else None,
+        "perp_delta_5m": perp_delta_5m if flow_5m["perp_bars"] else None,
+        "spot_bars_5m": flow_5m["spot_bars"],
+        "perp_bars_5m": flow_5m["perp_bars"],
         "global_ls_usdt": global_ls,
         "top_ls_usdt": top_ls,
         "coinm_share_pct": coinm_share * 100.0,
@@ -461,7 +460,7 @@ def build_magnet_bands(
         empty["lookback_hours"] = lookback_h
         return empty
 
-    rows = db.get_liquidations_range(start_ts, cutoff_end)
+    rows = _historical_liquidations(db, cfg, start_ts, cutoff_end)
     bands = compute_magnet_bands(
         rows,
         price_now,
@@ -472,7 +471,15 @@ def build_magnet_bands(
     )
     bands["lookback_hours"] = lookback_h
     bands["sample_n"] = len(rows)
+    bands["end_ts"] = cutoff_end
     return bands
+
+
+def _historical_liquidations(db: Database, cfg: dict, start: float, end: float) -> list:
+    max_age = float(cfg.get("detection", {}).get("window_seconds", 60))
+    return [row for row in db.get_liquidations_range(start, end)
+            if row["arrival"] is None or (row["arrival"] <= end
+                and not liquidation_time_issue(row["ts"], row["arrival"], max_age))]
 
 
 # --------------------------------------------------------------------------
@@ -485,97 +492,94 @@ def evaluate_precursor(
     now_ts: float | None = None,
     *,
     event_started_at: float | None = None,
+    dominant_side: str = "LONG",
+    markets: Sequence[dict] = (),
 ) -> dict:
-    """评估触发前 N 分钟的暖机强度。高前兆更偏顺势浪，低前兆更偏突发出清针。"""
+    """Compute precursor evidence using only observations before the first liquidation."""
     now = time.time() if now_ts is None else now_ts
     sc = cfg.get("scoring", {})
-    lookback_m = max(2.0, float(sc.get("precursor_lookback_minutes", 10.0)))
+    lookback = max(2.0, float(sc.get("precursor_lookback_minutes", 10.0)))
     liq_ref = max(50_000.0, float(sc.get("precursor_liq_ref_usd", 500_000.0)))
-    oi_build_warn = float(sc.get("oi_build_warn_pct", 0.15))
-    basis_full = float(sc.get("basis_overshoot_pct", 0.06))
-    cb_bear = float(sc.get("cb_premium_bear_pct", -0.05))
-    cb_bull = float(sc.get("cb_premium_bull_pct", 0.03))
-
-    end_ts = float(event_started_at if event_started_at is not None else now)
-    start_ts = end_ts - lookback_m * 60.0
-
+    oi_scale = max(0.05, float(sc.get("oi_build_warn_pct", 0.15)) * 2.0)
+    basis_scale = max(0.01, float(sc.get("basis_overshoot_pct", 0.06)))
+    end = min(event_started_at, now) if event_started_at is not None else now
+    start = end - lookback * 60
+    cutoff = math.nextafter(end, -math.inf)
+    direction = -1 if dominant_side == "LONG" else 1
     pre_liq_usd = 0.0
     if db is not None:
-        for r in db.get_liquidations_range(start_ts, end_ts):
-            pre_liq_usd += float(r["notional_usd"] or 0)
+        pre_liq_usd = sum(
+            row["notional_usd"] for row in _historical_liquidations(db, cfg, start, cutoff)
+            if row["arrival"] is not None and row["side"] == dominant_side
+        )
+    oi = state.compare_contract_oi(start, cutoff)
+    quotes = state.quotes_at(cutoff)
+    bars = {venue: state.klines.closed_bars(venue, start, end, as_of=cutoff)
+            for venue in ("SPOT", "USDT", "USDC", "COINM")}
+    min_bars = max(2, math.ceil(lookback * 0.6))
+    spot_minutes = len(bars["SPOT"])
+    perp_minutes = len({bar.minute_idx for v in ("USDT", "USDC", "COINM") for bar in bars[v]})
+    spot = sum(bar.delta_usd for bar in bars["SPOT"])
+    perp = sum(bar.delta_usd for venue in ("USDT", "USDC", "COINM") for bar in bars[venue])
     dim_liq = _clamp01(pre_liq_usd / liq_ref)
+    dim_oi = _clamp01((oi["change_pct"] or 0.0) / oi_scale)
+    dim_flow = _clamp01(direction * (0.35 * spot + 0.65 * perp) / 8_000_000.0)
+    basis = quotes.get("usdt_basis_pct")
+    cb = quotes.get("coinbase_premium_pct")
+    cb_scale = max(0.01, abs(float(sc.get(
+        "cb_premium_bear_pct" if direction < 0 else "cb_premium_bull_pct",
+        -0.05 if direction < 0 else 0.03,
+    ))))
+    dim_tape = max(_clamp01(direction * (basis or 0.0) / basis_scale),
+                   _clamp01(direction * (cb or 0.0) / cb_scale))
+    score = None
+    label = "不可评估"
+    if oi["markets"] or max(spot_minutes, perp_minutes) >= min_bars:
+        score = round(0.35 * dim_liq + 0.30 * dim_oi + 0.20 * dim_flow + 0.15 * dim_tape, 2)
+        label = "偏弱铺垫" if score < 0.20 else "中等铺垫" if score < 0.45 else "强铺垫"
 
-    oi_start, oi_end, _oi_btc, oi_pct = state.global_oi_delta(start_ts)
-    dim_oi = 0.0
-    if oi_pct is not None and oi_pct > 0:
-        dim_oi = _clamp01(oi_pct / max(0.05, oi_build_warn * 2.0))
-
-    flow = state.klines.window_flow(max(2, int(round(lookback_m))), end_ts)
-    spot_d = float(flow.get("spot_delta_usd") or 0.0)
-    perp_d = float(flow.get("perp_delta_usd") or 0.0)
-    # 多头爆仓前兆：现货/合约净卖；空头轧空前兆：净买。用绝对值取「方向压力」并偏好合约。
-    pressure = max(0.0, -min(spot_d, 0.0)) * 0.35 + max(0.0, -min(perp_d, 0.0)) * 0.65
-    # 若合约在大举买入而现货也追，同样算压力（轧空预热）
-    squeeze = max(0.0, max(spot_d, 0.0)) * 0.35 + max(0.0, max(perp_d, 0.0)) * 0.65
-    flow_pressure = max(pressure, squeeze)
-    dim_flow = _clamp01(flow_pressure / 8_000_000.0)
-
-    with state._lock:
-        basis = state.usdt_basis_pct
-        cb_prem = state.coinbase_premium_pct
-    dim_tape = 0.0
-    if basis is not None:
-        # 贴水加深或升水过大都算盘口已热
-        dim_tape = max(dim_tape, _clamp01(abs(basis) / max(0.01, basis_full)))
-    if cb_prem is not None:
-        if cb_prem <= 0:
-            dim_tape = max(dim_tape, _clamp01((-cb_prem) / max(0.01, abs(cb_bear))))
-        else:
-            dim_tape = max(dim_tape, _clamp01(cb_prem / max(0.01, cb_bull * 2.0)))
-
-    # 权重：强平预热 0.35 + OI 增仓 0.30 + 主动流 0.20 + 盘口 0.15
-    score = round(
-        min(1.0, 0.35 * dim_liq + 0.30 * dim_oi + 0.20 * dim_flow + 0.15 * dim_tape),
-        2,
-    )
-    if score < 0.20:
-        label = "偏弱铺垫"
-        hint = "触发前暖机弱，更偏突发出清针"
-    elif score < 0.45:
-        label = "中等铺垫"
-        hint = "触发前已有一定加压，需结合衰竭分判断"
-    else:
-        label = "强铺垫"
-        hint = "触发前已持续加压，更偏顺势浪/假出清风险"
-
-    reasons = [
-        f"前{lookback_m:.0f}m强平 {fmt_usd(pre_liq_usd)}",
-    ]
-    if oi_pct is not None:
-        reasons.append(f"OI {oi_pct:+.2f}%")
-    reasons.append(f"现货净买 {fmt_usd(spot_d)}")
-    reasons.append(f"合约净买 {fmt_usd(perp_d)}")
-    if basis is not None:
-        reasons.append(f"基差 {basis:+.3f}%")
-    if cb_prem is not None:
-        reasons.append(f"CB {cb_prem:+.3f}%")
-
+    # A candidate needs independent price and OI history for that exact contract.
+    oi_by_market = {(m["exchange"], m["symbol"]): m for m in oi["markets"]}
+    binance_bars = {"BTCUSDT": "USDT", "BTCUSDC": "USDC", "BTCUSD_PERP": "COINM"}
+    candidates = []
+    for market in markets:
+        exchange, symbol = market["exchange"], market["symbol"]
+        venue = binance_bars.get(symbol) if exchange == "binance" else None
+        evidence = oi_by_market.get((exchange, symbol))
+        series = bars.get(venue, [])
+        price_pct = (series[-1].close / series[0].open - 1.0) * 100.0 if (
+            len(series) >= min_bars and series[0].open > 0
+        ) else None
+        funding_key = {"USDT": "usdt_funding_pct", "COINM": "coinm_funding_pct"}.get(venue)
+        funding = quotes.get(funding_key)
+        candidate = {"exchange": exchange, "symbol": symbol, "price_pct": price_pct,
+                     "oi_pct": evidence["change_pct"] if evidence else None, "funding_pct": funding,
+                     "score": None}
+        if price_pct is not None and evidence is not None:
+            candidate["score"] = round(
+                0.5 * _clamp01(direction * price_pct / 0.5)
+                + 0.3 * _clamp01(evidence["change_pct"] / oi_scale)
+                + 0.2 * _clamp01(-direction * (funding or 0.0) / 0.05), 2,
+            )
+        candidates.append(candidate)
+    candidates.sort(key=lambda m: (m["score"] is None, -(m["score"] or 0.0)))
+    ranked = [m for m in candidates if m["score"] is not None]
+    strongest = ranked[0] if ranked and ranked[0]["score"] >= 0.25 else None
     return {
         "score": score,
         "label": label,
-        "hint": hint,
-        "lookback_minutes": lookback_m,
-        "pre_liq_usd": pre_liq_usd,
-        "oi_change_pct": oi_pct,
-        "spot_delta_usd": spot_d,
-        "perp_delta_usd": perp_d,
-        "dims": {
-            "liq": round(dim_liq, 2),
-            "oi": round(dim_oi, 2),
-            "flow": round(dim_flow, 2),
-            "tape": round(dim_tape, 2),
-        },
-        "reasons": reasons,
+        "hint": "合约前兆样本不足" if not ranked else "无明显合约前兆" if not strongest else "",
+        "coverage": {"spot_minutes": spot_minutes, "perp_minutes": perp_minutes,
+                     "oi_markets": len(oi["markets"]), "ranked_markets": len(ranked)},
+        "start_ts": start, "end_ts": end, "lookback_minutes": lookback,
+        "dominant_side": dominant_side, "pre_liq_usd": pre_liq_usd, "oi_change_pct": oi["change_pct"],
+        "oi_evidence": oi, "quote_sample_ts": quotes.get("sample_ts"),
+        "spot_delta_usd": spot if bars["SPOT"] else None,
+        "perp_delta_usd": perp if any(bars[v] for v in ("USDT", "USDC", "COINM")) else None,
+        "basis_pct": basis, "cb_premium_pct": cb,
+        "dims": {"liq": round(dim_liq, 2), "oi": round(dim_oi, 2),
+                 "flow": round(dim_flow, 2), "tape": round(dim_tape, 2)},
+        "candidates": candidates, "strongest": strongest,
     }
 
 
@@ -589,6 +593,7 @@ def evaluate_flush_quality(open_snap: dict | None, close_a: dict) -> dict:
     close_perp = close_a.get("perp_delta_5m")
     close_trend = bool(close_a.get("trend_warning"))
     close_spot_dump = bool(close_a.get("spot_dump_warning"))
+    spot_covered = close_spot is not None and close_a.get("spot_bars_5m", 4) >= 4
     dominant = close_a.get("dominant_side") or "LONG"
 
     open_oi = None
@@ -597,17 +602,13 @@ def evaluate_flush_quality(open_snap: dict | None, close_a: dict) -> dict:
         open_oi = open_snap.get("oi_change_pct")
         open_trend = bool(open_snap.get("trend_warning"))
 
-    spot_lead = False
-    if dominant == "LONG":
-        spot_lead = (close_spot is not None and close_spot <= -1_000_000.0) or close_spot_dump
-        perp_still_dump = close_perp is not None and close_perp <= -3_000_000.0
-        oi_flushed = close_oi is not None and close_oi <= -0.15
-        oi_building = close_oi is not None and close_oi >= 0.05
-    else:
-        spot_lead = (close_spot is not None and close_spot >= 1_000_000.0) or close_spot_dump
-        perp_still_dump = close_perp is not None and close_perp >= 3_000_000.0
-        oi_flushed = close_oi is not None and close_oi <= -0.15
-        oi_building = close_oi is not None and close_oi >= 0.05
+    direction = -1 if dominant == "LONG" else 1
+    flow_side = "卖" if dominant == "LONG" else "买"
+    spot_aligned = close_spot is not None and direction * close_spot >= 1_000_000.0
+    spot_lead = spot_aligned or close_spot_dump
+    perp_aligned = close_perp is not None and direction * close_perp >= 3_000_000.0
+    oi_flushed = close_oi is not None and close_oi <= -0.15
+    oi_building = close_oi is not None and close_oi >= 0.05
 
     turned = (
         open_oi is not None
@@ -622,7 +623,7 @@ def evaluate_flush_quality(open_snap: dict | None, close_a: dict) -> dict:
         and close_oi >= 0.0
     ) or (close_trend and not oi_flushed)
 
-    if turned and not spot_lead:
+    if turned and spot_covered and not spot_lead:
         tag = "turned_flush"
         badge = "🔄 中途转向 · 开增仓→收出清"
         note = (
@@ -631,32 +632,36 @@ def evaluate_flush_quality(open_snap: dict | None, close_a: dict) -> dict:
             else "开仓偏增仓，收口已转为出清"
         )
         advice = "浪潮后半段出现去杠杆迹象，勿用开仓禁区结论一刀切；可观察密集区是否企稳后再评估左侧。"
-    elif oi_flushed and not spot_lead and not close_trend:
+    elif oi_flushed and spot_covered and not spot_lead and not close_trend:
         tag = "true_flush"
         badge = "✅ 真出清 · 杠杆回落"
         note = (
-            f"收口全网 ΔOI {close_oi:+.2f}%，现货未持续领砸"
+            f"收口可比 ΔOI {close_oi:+.2f}%，现货未持续顺势施压"
             if close_oi is not None
             else "持仓净下降且现货态度尚可"
         )
-        advice = "出清证据偏向有效，可关注强平密集区/下方磁力带附近的左侧博弈（仍需二次确认）。"
-    elif oi_building or (close_trend and (spot_lead or perp_still_dump)) or stayed_fake:
+        advice = "可比 OI 已回落，观察后续价格对强平密集区的复测。"
+    elif oi_building or (close_trend and (spot_lead or perp_aligned)) or stayed_fake:
         tag = "fake_flush"
-        badge = "⚠️ 假出清 / 跌不停"
+        badge = "⚠️ 去杠杆不足 · " + (f"{flow_side}盘仍在推进" if spot_aligned or perp_aligned else "OI 未明显回落")
         parts = []
         if close_oi is not None:
             parts.append(f"ΔOI {close_oi:+.2f}%")
         if close_perp is not None:
-            parts.append(f"合约5m {fmt_usd(close_perp)}")
+            parts.append(f"合约5m {fmt_net_usd(close_perp)}")
         if close_spot is not None:
-            parts.append(f"现货5m {fmt_usd(close_spot)}")
-        note = " · ".join(parts) if parts else "OI 未降或主动流仍顺势推进"
-        advice = "OI 未实质回落或现货/合约仍在顺势砸盘，警惕二次插针；偏右侧顺势，严禁盲目左侧接刀。"
+            parts.append(f"现货5m {fmt_net_usd(close_spot)}")
+        note = " · ".join(parts)
+        advice = "观察强平结束后是否出现去杠杆和价格反转的证据。"
     else:
         tag = "local_sweep"
-        badge = "🟡 局部扫损 · 证据不足"
-        note = "出清与顺势证据都不充分，更像局部止损潮"
-        advice = "多看少动，等待回踩/反抽确认后再决定是否接针。"
+        badge = "🟡 出清质量待确认"
+        evidence = ["OI 缺少可比样本" if close_oi is None else f"可比 ΔOI {close_oi:+.2f}%"]
+        for market, aligned, net in (("现货", spot_aligned, close_spot), ("合约", perp_aligned, close_perp)):
+            if aligned:
+                evidence.append(f"{market}5m {fmt_net_usd(net)}")
+        note = " · ".join(evidence)
+        advice = "等待" + ("回踩" if dominant == "LONG" else "反抽") + "复测。"
 
     return {
         "tag": tag,
@@ -679,14 +684,67 @@ def _open_analysis_snapshot(analysis: dict) -> dict:
         "trend_warning",
         "spot_dump_warning",
         "oi_change_pct",
-        "oi_change_btc",
+        "oi_change_btc", "spot_bars_5m", "perp_bars_5m",
         "spot_delta_5m",
         "perp_delta_5m",
         "basis_pct",
         "cb_premium_pct",
-        "precursor",
+        "precursor", "oi_evidence", "quote_sample_ts", "spot_quote_times", "sampled_at", "spread", "rules",
+        "sources", "cb_premium_basis", "cb_trade_ts", "bn_spot_trade_ts", "perp_spot_basis_pct",
     )
     return {k: analysis.get(k) for k in keys if k in analysis}
+
+
+def evaluate_retest(retest: dict, state: MarketState, now: float) -> dict | None:
+    """Follow a bounce and retest on consecutive, closed Binance BTCUSDT bars."""
+    start, deadline = retest["start_ts"], retest["deadline_ts"]
+    sign = 1 if retest["side"] == "LONG" else -1
+    near = retest["cluster_high"] if sign > 0 else -retest["cluster_low"]
+    far = retest["cluster_low"] if sign > 0 else -retest["cluster_high"]
+    extreme = sign * retest["extreme"]
+    rebound_level = near + abs(near) * retest.get("rebound_bps", 5.0) / 10_000
+    bounced_at = None
+    result = dict(retest)
+    bars = state.klines.closed_bars("USDT", start, min(now, deadline), as_of=now)
+    observed = []
+    for index, bar in enumerate(bars, start=int(start // 60)):
+        if bar.minute_idx != index:
+            break
+        ts = (bar.minute_idx + 1) * 60
+        close = sign * bar.close
+        touch = bar.low if sign > 0 else -bar.high
+        observed.append({"end_ts": ts, "low": bar.low, "high": bar.high, "close": bar.close})
+        # A minute bar cannot establish the order of a break and recovery within that bar.
+        if touch < extreme:
+            result.update(status="invalidated", result_ts=ts)
+            break
+        if bounced_at is not None and touch <= near and close >= far:
+            result.update(status="held", result_ts=ts)
+            break
+        if bounced_at is None and close >= rebound_level:
+            bounced_at = ts
+    else:
+        if len(observed) == int((deadline - start) / 60):
+            result.update(status="expired", result_ts=deadline)
+
+    if result["status"] == "pending":
+        if now < deadline + 15:
+            return None
+        result.update(status="insufficient", result_ts=deadline)
+    result.update(bounced_at=bounced_at, bars=observed)
+    return result
+
+
+RETEST_STATUS_LABELS = {
+    "pending": "观察中", "held": "回踩守住", "invalidated": "极值失守",
+    "expired": "到时无有效复测", "insufficient": "分钟行情缺样", "unavailable": "无同市场参考价位",
+}
+
+
+def event_retest_label(retest: dict) -> str:
+    if retest["status"] == "held" and retest.get("side") == "SHORT":
+        return "反抽受阻"
+    return RETEST_STATUS_LABELS.get(retest["status"], retest["status"])
 
 
 def enrich_pulse_analysis(
@@ -695,8 +753,6 @@ def enrich_pulse_analysis(
     cfg: dict,
     *,
     db: Database | None = None,
-    ref_oi_btc: float | None = None,
-    ref_oi_tuple: tuple[float | None, float | None, float | None] | None = None,
     now_ts: float | None = None,
     phase: str = "open",
     open_snapshot: dict | None = None,
@@ -709,11 +765,18 @@ def enrich_pulse_analysis(
         event_summary,
         state,
         cfg,
-        ref_oi_btc=ref_oi_btc,
-        ref_oi_tuple=ref_oi_tuple,
         now_ts=now,
     )
+    analysis["sampled_at"] = now
+    analysis["sources"] = state.feed_health.snapshot()
+    analysis["spread"] = event_summary.get("spread", [])
+    analysis["rules"] = {
+        "version": 4,
+        "scoring": dict(cfg.get("scoring", {})),
+        "detection": dict(cfg.get("detection", {})),
+    }
 
+    anchor = float(event_summary.get("oi_anchor_at") or event_summary.get("started_at") or now)
     magnets = build_magnet_bands(
         db,
         state,
@@ -721,7 +784,7 @@ def enrich_pulse_analysis(
         now_ts=now,
         event_price_low=event_price_low,
         event_price_high=event_price_high,
-        end_ts=float(event_summary.get("started_at") or now),
+        end_ts=math.nextafter(anchor, -math.inf),
     )
     analysis["magnets"] = magnets
 
@@ -731,14 +794,33 @@ def enrich_pulse_analysis(
             db,
             cfg,
             now_ts=now,
-            event_started_at=float(event_summary.get("started_at") or now),
+            event_started_at=anchor,
+            dominant_side=analysis["dominant_side"],
+            markets=event_summary.get("spread", ()),
         )
     else:
         precursor = open_snapshot.get("precursor") or {}
     analysis["precursor"] = precursor
 
     if phase == "close":
-        fq = evaluate_flush_quality(open_snapshot, analysis)
+        open_oi = (open_snapshot or {}).get("oi_evidence")
+        close_oi = analysis["oi_evidence"]
+        comparable_open = open_snapshot
+        comparable_close = analysis
+        if open_oi is not None:
+            comparable_open = {**open_snapshot, "oi_change_pct": None}
+            open_markets = {(m["exchange"], m["symbol"]): m for m in open_oi["markets"]}
+            common = [(open_markets[key], m) for m in close_oi["markets"]
+                      if (key := (m["exchange"], m["symbol"])) in open_markets]
+            if common and open_oi["start_ts"] == close_oi["start_ts"]:
+                base = sum(open_market["start_btc"] for open_market, _ in common)
+                comparable_open["oi_change_pct"] = (
+                    sum(m["end_btc"] for m, _ in common) / base - 1.0
+                ) * 100.0
+                comparable_close = {**analysis, "oi_change_pct": (
+                    sum(m["end_btc"] for _, m in common) / base - 1.0
+                ) * 100.0}
+        fq = evaluate_flush_quality(comparable_open, comparable_close)
         analysis["flush_quality"] = fq
         # 收口建议优先采用出清质量研判
         if fq.get("advice"):
@@ -756,70 +838,58 @@ def enrich_pulse_analysis(
 def _aggregate_window_metrics(
     state: MarketState, db: Database | None, start_ts: float, end_ts: float
 ) -> dict:
-    mins = max(1, int(round((end_ts - start_ts) / 60.0)))
-    k_flow = state.klines.window_flow(mins, end_ts)
-    rows = db.get_metrics_range(start_ts, end_ts) if db is not None else []
+    start_minute = math.ceil(start_ts / 60) * 60
+    last_minute = math.floor(end_ts / 60) * 60 - 60
+    expected = max(1, int((last_minute - start_minute) // 60) + 1)
+    rows = db.get_metrics_range(start_minute, last_minute) if db is not None else []
+    by_minute = {r["minute_ts"]: dict(r) for r in rows}
+    bars_usdt = state.klines.closed_bars("USDT", start_ts, end_ts, as_of=end_ts)
+    bars_spot = state.klines.closed_bars("SPOT", start_ts, end_ts, as_of=end_ts)
+    for bar in bars_spot:
+        row = by_minute.setdefault(bar.minute_idx * 60, {})
+        row.update(spot_close=bar.close, spot_vol_usd=bar.vol_usd, spot_delta_usd=bar.delta_usd)
+    perp_by_minute: dict[int, list] = {}
+    for venue in ("USDT", "USDC", "COINM"):
+        for bar in state.klines.closed_bars(venue, start_ts, end_ts, as_of=end_ts):
+            perp_by_minute.setdefault(bar.minute_idx * 60, []).append(bar)
+    for minute, bars in perp_by_minute.items():
+        row = by_minute.setdefault(minute, {})
+        row.update(perp_vol_usd=sum(b.vol_usd for b in bars), perp_delta_usd=sum(b.delta_usd for b in bars))
+    for bar in bars_usdt:
+        by_minute[bar.minute_idx * 60]["usdt_close"] = bar.close
 
-    # 如果内存中 1m K 线覆盖率 >= 65%（或 DB 条数更少），优先用高实时度的 KlineStore
-    expected_bars = max(5, int(mins * 0.65))
-    use_kline = k_flow["spot_bars"] >= expected_bars or k_flow["spot_bars"] >= len(rows)
-
-    if use_kline and (k_flow["spot_bars"] > 0 or k_flow["perp_bars"] > 0):
-        res = dict(k_flow)
-    elif rows:
-        prices = [r["spot_close"] or r["usdt_mark"] for r in rows if (r["spot_close"] or r["usdt_mark"])]
-        p_open = prices[0] if prices else None
-        p_close = prices[-1] if prices else None
-        p_high = max(prices) if prices else None
-        p_low = min(prices) if prices else None
-        res = {
-            "spot_vol_usd": sum(r["spot_vol_usd"] or 0.0 for r in rows),
-            "spot_delta_usd": sum(r["spot_delta_usd"] or 0.0 for r in rows),
-            "perp_vol_usd": sum(r["perp_vol_usd"] or 0.0 for r in rows),
-            "perp_delta_usd": sum(r["perp_delta_usd"] or 0.0 for r in rows),
-            "price_open": p_open,
-            "price_close": p_close,
-            "price_high": p_high,
-            "price_low": p_low,
-            "price_change_pct": ((p_close / p_open - 1.0) * 100.0 if (p_open and p_close and p_open > 0) else None),
-            "spot_change_pct": ((p_close / p_open - 1.0) * 100.0 if (p_open and p_close and p_open > 0) else None),
-            "range_pct": ((p_high / p_low - 1.0) * 100.0 if (p_low and p_high and p_low > 0) else None),
-            "spot_bars": len(rows),
-            "perp_bars": len(rows),
-        }
+    price_bars = bars_usdt or bars_spot
+    if len(price_bars) / expected >= 0.65:
+        p_open, p_close = price_bars[0].open, price_bars[-1].close
+        p_high, p_low = max(b.high for b in price_bars), min(b.low for b in price_bars)
     else:
-        res = dict(k_flow)
+        ordered = [by_minute[m] for m in sorted(by_minute)]
+        field = max(("usdt_close", "spot_close", "usdt_mark"),
+                    key=lambda key: sum(bool(r.get(key)) for r in ordered))
+        prices = [r[field] for r in ordered if r.get(field)]
+        p_open, p_close = (prices[0], prices[-1]) if prices else (None, None)
+        p_low, p_high = (min(prices), max(prices)) if prices else (None, None)
 
-    # 全网同口径 OI 起点与终点
-    oi_start, oi_end, oi_chg_btc, oi_chg_pct = state.global_oi_delta(start_ts)
-    if db is not None and (oi_start is None or oi_end is None):
-        oi_rows = db.get_metrics_range(start_ts - 3600, end_ts)
-        oi_vals = [
-            (r["minute_ts"], r["oi_global_btc"] or r["oi_total_btc"])
-            for r in oi_rows
-            if (r["oi_global_btc"] or r["oi_total_btc"])
-        ]
-        if oi_vals:
-            if oi_start is None:
-                before = [v for ts, v in oi_vals if ts <= start_ts]
-                oi_start = before[-1] if before else oi_vals[0][1]
-            if oi_end is None:
-                oi_end = oi_vals[-1][1]
-        if oi_end is not None and oi_start is not None and oi_start > 0:
-            oi_chg_btc = oi_end - oi_start
-            oi_chg_pct = (oi_chg_btc / oi_start) * 100.0
-
-    cb_prem_avg = state.cb_premium_avg(mins / 60.0, end_ts)
+    oi = state.compare_contract_oi(start_ts, end_ts, hourly_start=True)
+    cb_prem_avg = state.cb_premium_avg((end_ts - start_ts) / 3600, end_ts)
     if cb_prem_avg is None and rows:
-        cb_vals = [float(r["coinbase_premium_pct"]) for r in rows if r["coinbase_premium_pct"] is not None]
-        if cb_vals:
-            cb_prem_avg = sum(cb_vals) / len(cb_vals)
+        cb_vals = [r["coinbase_premium_cg_pct"] for r in rows if r["coinbase_premium_cg_pct"] is not None]
+        cb_prem_avg = sum(cb_vals) / len(cb_vals) if cb_vals else None
 
-    res["oi_start_btc"] = oi_start
-    res["oi_end_btc"] = oi_end
-    res["oi_change_btc"] = oi_chg_btc
-    res["oi_change_pct"] = oi_chg_pct
-    res["cb_prem_avg"] = cb_prem_avg
+    res = {
+        "price_open": p_open, "price_close": p_close, "price_high": p_high, "price_low": p_low,
+        "price_change_pct": (p_close / p_open - 1.0) * 100.0 if p_open and p_close else None,
+        "range_pct": (p_high / p_low - 1.0) * 100.0 if p_high and p_low else None,
+        "oi_start_btc": oi["start_btc"], "oi_end_btc": oi["end_btc"],
+        "oi_change_btc": oi["change_btc"], "oi_change_pct": oi["change_pct"],
+        "oi_evidence": oi, "cb_prem_avg": cb_prem_avg,
+    }
+    for venue in ("spot", "perp"):
+        for metric in ("vol_usd", "delta_usd"):
+            key = f"{venue}_{metric}"
+            res[key] = sum(r.get(key) or 0.0 for r in by_minute.values())
+        res[f"{venue}_coverage"] = sum(r.get(f"{venue}_delta_usd") is not None
+                                       for r in by_minute.values()) / expected
     return res
 
 
@@ -842,7 +912,7 @@ def build_bedtime_checkup(
     agg_4h = _aggregate_window_metrics(state, db, now - 4 * 3600, now)
     with state._lock:
         cur_oi = state.oi_global_btc if state.oi_global_btc is not None else (state.oi_total_btc or agg_4h["oi_end_btc"])
-        oi_pct_7d = state.oi_7d_percentile()
+        oi_pct_7d = state.oi_7d_percentile(now_ts=now)
         oi_bn = state.oi_binance_btc
         oi_bb = state.oi_bybit_btc
         oi_ox = state.oi_okx_btc
@@ -855,7 +925,7 @@ def build_bedtime_checkup(
         coinm_funding = state.coinm_funding_pct
         bybit_funding = state.bybit_funding_pct
         okx_funding = state.okx_funding_pct
-        cb_prem_now = state.coinbase_premium_pct
+        cb_prem_now = state.quotes_at(now).get("coinbase_premium_pct")
         cb_price = state.coinbase_price
         global_ls = state.global_ls_usdt
         top_ls = state.top_ls_usdt
@@ -985,6 +1055,11 @@ def build_bedtime_checkup(
             "👉 行动建议：可按计划休息，留仓仍需带好夜间防插针止损。"
         )
 
+    if min(agg_4h["spot_coverage"], agg_4h["perp_coverage"]) < 0.8 or oi_4h_pct is None:
+        risk_factors.append("4h 行情覆盖不足或 ΔOI 不可比")
+        if risk_level != "high":
+            risk_level, badge = "insufficient", "⚪ 数据不足 · 风险待定"
+            advice = "当前分数仅反映已有样本。"
     if not risk_factors:
         risk_factors.append("各维度指标暂时均衡，未见明显极端拥挤或背离")
 
@@ -1006,6 +1081,8 @@ def build_bedtime_checkup(
         "oi_coinm_btc": oi_coinm,
         "oi_pct_7d": oi_pct_7d,
         "oi_4h_pct": oi_4h_pct,
+        "spot_coverage": agg_4h["spot_coverage"], "perp_coverage": agg_4h["perp_coverage"],
+        "oi_evidence": agg_4h["oi_evidence"],
         "price_4h_pct": price_4h_pct,
         "range_4h_pct": range_4h_pct,
         "spot_delta_4h": spot_delta_4h,
@@ -1049,8 +1126,27 @@ def build_morning_report(
     bin_usd = float(det_cfg.get("cluster_bin_usd", 50.0))
 
     agg = _aggregate_window_metrics(state, db, start_ts, now)
-    liq_rows = db.get_liquidations_range(start_ts, now) if db is not None else []
+    liq_rows = _historical_liquidations(db, cfg, start_ts, now) if db is not None else []
     ev_rows = db.get_events_range(start_ts, now) if db is not None else []
+    feed_coverage = {}
+    if db is not None:
+        state.feed_health.checkpoint(db, now)
+        coverage = db.feed_coverage(start_ts, now)
+        feed_coverage = {
+            venue: min(coverage.get(feed, 0.0) for feed in feeds)
+            for venue, feeds in liquidation_feeds(cfg).items()
+        }
+    retest_counts: dict[str, int] = {}
+    for row in ev_rows:
+        if not row["analysis_json"]:
+            continue
+        try:
+            retest = json.loads(row["analysis_json"]).get("retest")
+        except (AttributeError, ValueError):
+            continue
+        if retest and (retest.get("result_ts") or 0) <= now:
+            status = retest["status"]
+            retest_counts[status] = retest_counts.get(status, 0) + 1
 
     long_liqs = [r for r in liq_rows if r["side"] == "LONG"]
     short_liqs = [r for r in liq_rows if r["side"] == "SHORT"]
@@ -1088,7 +1184,7 @@ def build_morning_report(
         price_now = state.current_price() or agg.get("price_close")
         basis_now = state.usdt_basis_pct
         funding_now = state.usdt_funding_pct
-        cb_prem_now = state.coinbase_premium_pct
+        cb_prem_now = state.quotes_at(now).get("coinbase_premium_pct")
         global_ls = state.global_ls_usdt
         top_ls = state.top_ls_usdt
 
@@ -1100,7 +1196,10 @@ def build_morning_report(
         or (cb_ref is not None and ((price_chg >= 0.8 and cb_ref >= 0.03) or (price_chg <= -0.8 and cb_ref <= -0.03)))
     )
 
-    if (
+    if min(agg["spot_coverage"], agg["perp_coverage"]) < 0.8 or agg["price_change_pct"] is None:
+        regime, regime_badge = "insufficient", "⚪ 夜间行情样本不足"
+        hedge_hint = "当前报告仅汇总已收到的数据，走势待定。"
+    elif (
         (total_liq_usd >= min_night_liq and oi_chg_pct is not None and oi_chg_pct <= -0.35)
         or (total_liq_usd >= 2.0 * min_night_liq and (oi_chg_pct is None or oi_chg_pct <= 0.05) and not same_dir_spot)
     ):
@@ -1120,7 +1219,12 @@ def build_morning_report(
             f"夜间现货主动流与价格方向一致且持仓未大幅流出，属于真实趋势{dir_txt}！\n"
             "👉 拆对冲参考：若昨晚锁了对冲，千万不要因为“跌多/涨多了”急着平掉顺势保护边去死扛逆势单，优先在反弹/回踩乏力处先砍逆势亏损端。"
         )
-    elif amp < 1.5 and total_liq_usd < min_night_liq:
+    elif (amp < 1.5 and total_liq_usd < min_night_liq and oi_chg_pct is not None
+          and ((feed_coverage and min(feed_coverage.values()) < 0.8)
+               or not cfg.get("storage", {}).get("store_all_liquidations", True))):
+        regime, regime_badge = "insufficient", "⚪ 夜间强平流覆盖不足"
+        hedge_hint = "价格区间偏窄，强平样本覆盖不足，强平活跃度待定。"
+    elif amp < 1.5 and total_liq_usd < min_night_liq and oi_chg_pct is not None:
         regime = "quiet_chop"
         regime_badge = "😴 夜间缩量窄幅横盘"
         oi_note = ""
@@ -1130,6 +1234,9 @@ def build_morning_report(
             f"夜间振幅仅 {amp:.2f}%、强平清淡{oi_note}。\n"
             "👉 拆对冲参考：目前无明显单边趋势压力，可根据早盘 08:00 后现货主动方向与日内关键位从容拆仓。"
         )
+    elif oi_chg_pct is None:
+        regime, regime_badge = "insufficient", "⚪ 夜间 ΔOI 不可比"
+        hedge_hint = "杠杆变化待定，以下价格和强平数据供复盘。"
     else:
         regime = "mixed_volatility"
         regime_badge = "⚡ 夜间双向剧烈博弈"
@@ -1152,6 +1259,8 @@ def build_morning_report(
         "oi_end_btc": agg.get("oi_end_btc"),
         "oi_change_btc": oi_chg_btc,
         "oi_change_pct": oi_chg_pct,
+        "spot_coverage": agg["spot_coverage"], "perp_coverage": agg["perp_coverage"],
+        "oi_evidence": agg["oi_evidence"],
         "spot_vol_usd": agg.get("spot_vol_usd", 0.0),
         "spot_delta_usd": spot_delta,
         "perp_vol_usd": agg.get("perp_vol_usd", 0.0),
@@ -1173,6 +1282,8 @@ def build_morning_report(
         "okx_liq_usd": okx_liq_usd,
         "n_liquidations": len(liq_rows),
         "n_events": len(ev_rows),
+        "feed_coverage": feed_coverage,
+        "retest_counts": retest_counts,
         "long_cluster": long_cluster,
         "short_cluster": short_cluster,
         "regime": regime,
@@ -1187,7 +1298,8 @@ def build_morning_report(
 class BtcRollingWindow:
     def __init__(self, seconds: float) -> None:
         self.seconds = float(seconds)
-        self.items: deque[Liq] = deque()
+        self.items: list[tuple[float, int, Liq]] = []
+        self._sequence = 0
         self.total = 0.0
         self.long = 0.0
         self.short = 0.0
@@ -1200,7 +1312,8 @@ class BtcRollingWindow:
         self.second_counts: dict[int, int] = {}
 
     def add(self, liq: Liq) -> None:
-        self.items.append(liq)
+        self._sequence += 1
+        heapq.heappush(self.items, (liq.window_ts, self._sequence, liq))
         self.total += liq.notional_usd
         if liq.side == "LONG":
             self.long += liq.notional_usd
@@ -1221,13 +1334,13 @@ class BtcRollingWindow:
         else:
             self.binance += liq.notional_usd
 
-        sec = int(liq.ts)
+        sec = int(liq.window_ts)
         self.second_counts[sec] = self.second_counts.get(sec, 0) + 1
 
     def expire(self, now: float) -> None:
         cutoff = now - self.seconds
-        while self.items and self.items[0].arrival < cutoff:
-            l = self.items.popleft()
+        while self.items and self.items[0][0] < cutoff:
+            ts, _, l = heapq.heappop(self.items)
             self.total -= l.notional_usd
             if l.side == "LONG":
                 self.long -= l.notional_usd
@@ -1247,7 +1360,7 @@ class BtcRollingWindow:
             else:
                 self.binance -= l.notional_usd
 
-            sec = int(l.ts)
+            sec = int(ts)
             rem = self.second_counts.get(sec, 0) - 1
             if rem <= 0:
                 self.second_counts.pop(sec, None)
@@ -1323,8 +1436,6 @@ class Event:
         is_night_mode: bool,
         now: float,
         max_timeline: int,
-        ref_oi_btc: float | None = None,
-        ref_oi_tuple: tuple[float | None, float | None, float | None] | None = None,
     ) -> None:
         self.id = eid
         self.status = "open"
@@ -1332,6 +1443,9 @@ class Event:
         self.is_night_mode = is_night_mode
         self.started_at: float | None = None
         self.last_ts: float | None = None
+        self.triggered_at = now
+        self.closed_at: float | None = None
+        self.oi_anchor_at: float | None = None
         self.trigger_total = trigger_total
         self.peak = trigger_total
         self.last_hot = now
@@ -1344,16 +1458,22 @@ class Event:
         self.pending: list[tuple] = []
         self.tl_count = 0
         self.max_tl = max_timeline
-        self.ref_oi_btc = ref_oi_btc
-        self.ref_oi_tuple = ref_oi_tuple
         self.cluster: dict = {}
         self.analysis: dict = {}
         self.open_snapshot: dict | None = None
+        self._markets: dict[tuple[str, str], dict] = {}
 
     def add(self, l: Liq) -> None:
-        if self.started_at is None:
-            self.started_at = l.ts
-        self.last_ts = l.ts
+        self.started_at = l.ts if self.started_at is None else min(self.started_at, l.ts)
+        self.last_ts = l.ts if self.last_ts is None else max(self.last_ts, l.ts)
+        market = self._markets.setdefault((l.exchange, l.symbol), {
+            "exchange": l.exchange, "symbol": l.symbol, "first_ts": l.ts,
+            "first_arrival": l.arrival, "usd": 0.0, "count": 0,
+        })
+        market["first_ts"] = min(market["first_ts"], l.ts)
+        market["first_arrival"] = min(market["first_arrival"], l.arrival)
+        market["usd"] += l.notional_usd
+        market["count"] += 1
         self.n += 1
         self.total += l.notional_usd
         if l.side == "LONG":
@@ -1374,11 +1494,11 @@ class Event:
         else:
             self.binance += l.notional_usd
 
-        self.active_secs.add(int(l.ts))
+        self.active_secs.add(int(l.window_ts))
         self.liqs.append(l)
         if self.tl_count < self.max_tl:
             self.pending.append(
-                (self.id, l.ts, l.symbol, l.market, l.side, l.price, l.qty_btc, l.notional_usd, l.exchange)
+                (self.id, *l.row())
             )
             self.tl_count += 1
 
@@ -1387,10 +1507,16 @@ class Event:
         return sum(1 for v in (self.binance, self.bybit, self.okx) if v > 1e-6)
 
     def summary_dict(self) -> dict:
+        spread = [
+            {**m, "lead_seconds": m["first_ts"] - self.started_at, "share": m["usd"] / self.total}
+            for m in sorted(self._markets.values(), key=lambda m: (m["first_ts"], -m["usd"]))
+        ]
         return {
             "id": self.id,
             "started_at": self.started_at,
             "ended_at": self.last_ts,
+            "oi_anchor_at": self.oi_anchor_at,
+            "spread": spread,
             "total_usd": self.total,
             "long_usd": self.long,
             "short_usd": self.short,
@@ -1460,11 +1586,10 @@ class BtcPulseDetector:
         self.notifier = notifier
         self.collector = collector
 
-        src_det = (base_cfg or cfg)["detection"]
-        src_sch = (base_cfg or cfg)["schedule"]
+        defaults = base_cfg or cfg
         self.base_params: dict[str, int | float | str | bool] = {}
         for spec in PARAM_SPEC_MAP.values():
-            raw = src_det[spec.key] if spec.section == "detection" else src_sch[spec.key]
+            raw = defaults[spec.section][spec.key]
             self.base_params[spec.key] = parse_param_value(spec, raw)
 
         d = cfg["detection"]
@@ -1495,15 +1620,26 @@ class BtcPulseDetector:
         self.overrides: set[str] = set()
         self.window = BtcRollingWindow(self.window_s)
         self.baseline = Baseline(self.base_min)
+        self._venue_baselines = {venue.lower(): Baseline(self.base_min) for venue in liquidation_feeds(cfg)}
         self.event: Event | None = None
         self.pending_liqs: list[tuple] = []
         self.msg_count = 0
+        self.rejected_liqs: Counter[tuple[str, str]] = Counter()
         self.started = time.time()
         self.last_msg = 0.0
         self._last_save = 0.0
         self._last_eid = ""
         self._eid_seq = 0
-        self._tasks: set[asyncio.Task] = set()
+        self._retests = {
+            row["id"]: (bool(row["is_night_mode"]), json.loads(row["analysis_json"]))
+            for row in db.pending_retests()
+        }
+        self._retest_check_bucket = -1
+        self._last_feed_checkpoint = 0.0
+        self._trade_enabled = bool(cfg.get("source", {}).get("trade_flow_enabled", True))
+        self._trade_after = {
+            row["event_id"]: row["anchor_ts"] for row in db.trade_flows()
+        }
 
     def effective_min_usd(self, now: float | None = None) -> tuple[float, bool]:
         ts = time.time() if now is None else now
@@ -1526,6 +1662,7 @@ class BtcPulseDetector:
             "min_baseline_minutes": self.min_base_min,
             "end_ratio": self.end_ratio,
             "quiet_seconds": self.quiet,
+            "retest_minutes": self.cfg["scoring"]["retest_minutes"],
             "bedtime_report_time": self.bedtime_time,
             "morning_report_time": self.morning_time,
             "sleep_window": self.sleep_window,
@@ -1549,6 +1686,8 @@ class BtcPulseDetector:
         elif key == "baseline_minutes":
             self.base_min = int(val)
             self.baseline.resize(int(val), now=now)
+            for baseline in self._venue_baselines.values():
+                baseline.resize(int(val), now=now)
         elif key == "min_baseline_minutes":
             self.min_base_min = int(val)
         elif key == "end_ratio":
@@ -1636,10 +1775,20 @@ class BtcPulseDetector:
     def on_liq(self, liq: Liq) -> None:
         self.msg_count += 1
         self.last_msg = liq.arrival
-        self.window.add(liq)
-        self.baseline.add(liq.arrival, liq.notional_usd)
         if self.store_all:
             self.pending_liqs.append(liq.row())
+        issue = liquidation_time_issue(liq.ts, liq.arrival, self.window_s)
+        if issue:
+            key = (liq.exchange, issue)
+            self.rejected_liqs[key] += 1
+            if self.rejected_liqs[key] == 1:
+                log.warning("ignoring liquidation for live detection: %s %s %s (event_ts=%.3f arrival=%.3f)",
+                            liq.exchange, liq.symbol, issue, liq.ts, liq.arrival)
+            return
+        self.window.add(liq)
+        self.baseline.add(liq.arrival, liq.notional_usd)
+        if liq.exchange in self._venue_baselines:
+            self._venue_baselines[liq.exchange].add(liq.arrival, liq.notional_usd)
         if self.event:
             self.event.add(liq)
 
@@ -1658,6 +1807,15 @@ class BtcPulseDetector:
             elif now - ev.last_hot >= self.quiet:
                 self._close("closed", now=now)
         self.flush(now)
+        if now - self._last_feed_checkpoint >= 10:
+            self._checkpoint_feeds(now)
+        for event_id, anchor in list(self._trade_after.items()):
+            if now >= anchor + 65:
+                if self._save_flow(event_id, "after", anchor):
+                    del self._trade_after[event_id]
+        if self._retests and int(now // 5) != self._retest_check_bucket:
+            self._retest_check_bucket = int(now // 5)
+            self._check_retests(now)
 
     def _should_trigger(self, now: float) -> str | None:
         w = self.window
@@ -1706,14 +1864,6 @@ class BtcPulseDetector:
         w = self.window
         _, is_night = self.effective_min_usd(now)
         eid = self._next_event_id(now)
-        first_ts = w.items[0].ts if w.items else now
-        ref_oi_tuple = self.state.oi_tuple_at_or_before(first_ts - 15 * 60)
-        if ref_oi_tuple is None:
-            ref_oi_tuple = self.state.oi_tuple_at_or_before(first_ts) or self.state.latest_oi_tuple()
-        ref_oi = self.state.oi_at_or_before(first_ts - 15 * 60)
-        if ref_oi is None:
-            ref_oi = self.state.oi_at_or_before(first_ts) or self.state.oi_global_btc or self.state.oi_total_btc
-
         ev = Event(
             eid,
             w.total,
@@ -1721,11 +1871,10 @@ class BtcPulseDetector:
             is_night,
             now,
             self.max_tl,
-            ref_oi_btc=ref_oi,
-            ref_oi_tuple=ref_oi_tuple,
         )
-        for l in list(w.items):
-            ev.add(l)
+        for _, _, liq in sorted(w.items, key=lambda item: item[1]):
+            ev.add(liq)
+        ev.oi_anchor_at = w.items[0][0]
         ev.cluster = compute_price_cluster(ev.liqs, self.cluster_bin_usd)
         self.event = ev
 
@@ -1742,22 +1891,26 @@ class BtcPulseDetector:
             fmt_usd(w.okx),
         )
 
-        # 若在 asyncio 事件循环中且有 collector，异步刷新实时多所 OI/基差后再发 OPEN 卡片（最多等 3s）
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-
-        if loop is not None and self.collector is not None:
-            self._apply_pulse_analysis(ev, phase="open", now_ts=now)
-            self.db.upsert_event(ev.to_row())
-            task = loop.create_task(self._enrich_and_notify_open(ev, now))
-            self._tasks.add(task)
-            task.add_done_callback(self._tasks.discard)
-        else:
-            self._apply_pulse_analysis(ev, phase="open", now_ts=now)
-            self.db.upsert_event(ev.to_row())
-            self._notify(self.tg_open, ev.is_night_mode, lambda: msg_event_open(ev, self.window_s))
+        self._apply_pulse_analysis(ev, phase="open", now_ts=now)
+        self._checkpoint_feeds(now)
+        cutoff = (int(now // 60) - math.ceil(self.window_s / 60)) * 60
+        coverage = self.db.feed_coverage(cutoff - self.base_min * 60, cutoff)
+        tracked = liquidation_feeds(self.cfg)
+        intensity = {}
+        for venue, feed_ids in tracked.items():
+            key = venue.lower()
+            avg = self._venue_baselines[key].avg_per_minute(now, self.window_s, self.min_base_min)
+            usd = getattr(w, key)
+            covered = min(coverage.get(feed, 0.0) for feed in feed_ids)
+            intensity[venue] = {"window_usd": usd, "coverage": covered,
+                                "ratio": usd / (avg * self.window_s / 60) if avg and covered >= 0.8 else None}
+        ev.analysis["venue_intensity"] = intensity
+        ev.open_snapshot["venue_intensity"] = intensity
+        self.db.upsert_event(ev.to_row())
+        if self._trade_enabled:
+            self._save_flow(ev.id, "trigger", math.floor(now) - 1)
+        self._notify(self.tg_open, ev.is_night_mode,
+                     lambda: msg_event_open(ev, self.window_s, tz_offset_hours=self.tz_offset))
 
     def _apply_pulse_analysis(self, ev: Event, *, phase: str, now_ts: float) -> None:
         """开/收口统一enrich：衰竭分 + 磁力带 + 前兆 +（收口）出清质量。"""
@@ -1767,8 +1920,6 @@ class BtcPulseDetector:
             self.state,
             self.cfg,
             db=self.db,
-            ref_oi_btc=ev.ref_oi_btc,
-            ref_oi_tuple=ev.ref_oi_tuple,
             now_ts=now_ts,
             phase=phase,
             open_snapshot=ev.open_snapshot,
@@ -1776,33 +1927,13 @@ class BtcPulseDetector:
             event_price_high=c.get("price_high"),
         )
         ev.analysis = analysis
+        analysis["event_times"] = {
+            "first_liquidation_ts": ev.started_at, "trigger_ts": ev.triggered_at,
+            "last_liquidation_ts": ev.last_ts, "close_ts": ev.closed_at,
+            "analysis_anchor_ts": ev.oi_anchor_at,
+        }
         if phase == "open":
             ev.open_snapshot = analysis.get("open_snapshot") or _open_analysis_snapshot(analysis)
-
-    async def _enrich_and_notify_open(self, ev: Event, open_ts: float) -> None:
-        from telegram_bot import msg_event_open
-
-        loop = asyncio.get_running_loop()
-        try:
-            if self.collector is not None:
-                fut = loop.run_in_executor(None, self.collector.poll_fast, 8.0)
-                try:
-                    await asyncio.wait_for(asyncio.shield(fut), 3.0)
-                except asyncio.TimeoutError:
-                    log.debug("open fast REST poll slow (>3s), sending with cached state")
-                except Exception as e:
-                    log.debug("open fast REST poll error: %s", e)
-            if ev.status == "open":
-                ev.cluster = compute_price_cluster(ev.liqs, self.cluster_bin_usd)
-                self._apply_pulse_analysis(ev, phase="open", now_ts=time.time())
-                self.db.upsert_event(ev.to_row())
-            self._notify(self.tg_open, ev.is_night_mode, lambda: msg_event_open(ev, self.window_s))
-        except asyncio.CancelledError:
-            self._notify(self.tg_open, ev.is_night_mode, lambda: msg_event_open(ev, self.window_s))
-            raise
-        except Exception:
-            log.exception("enrich_and_notify_open failed")
-            self._notify(self.tg_open, ev.is_night_mode, lambda: msg_event_open(ev, self.window_s))
 
     def _close(self, status: str, now: float | None = None) -> None:
         from telegram_bot import msg_event_close
@@ -1813,54 +1944,90 @@ class BtcPulseDetector:
         ev.status = status
         self.event = None
         end_ts = time.time() if now is None else now
+        ev.closed_at = end_ts
         try:
             if ev.pending:
                 self.db.add_timeline(ev.pending)
                 ev.pending.clear()
             ev.cluster = compute_price_cluster(ev.liqs, self.cluster_bin_usd)
             self._apply_pulse_analysis(ev, phase="close", now_ts=end_ts)
+            if status == "closed":
+                self._start_retest(ev, end_ts)
             self.db.upsert_event(ev.to_row())
+            if (ev.analysis.get("retest") or {}).get("status") == "pending":
+                self._retests[ev.id] = (ev.is_night_mode, ev.analysis)
+            if self._trade_enabled and status == "closed":
+                self._save_flow(ev.id, "close", math.floor(end_ts) - 1)
+                anchor = math.ceil(end_ts)
+                self.db.save_trade_flow(ev.id, "after", anchor, None)
+                self._trade_after[ev.id] = anchor
         except Exception:
             log.exception("failed to finalize event %s", ev.id)
 
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-
-        if status == "closed" and loop is not None and self.collector is not None:
-            task = loop.create_task(self._finalize_and_notify_close(ev, status, end_ts))
-            self._tasks.add(task)
-            task.add_done_callback(self._tasks.discard)
-        else:
-            self._log_close(ev, status)
-            self._notify(self.tg_close, ev.is_night_mode, lambda: msg_event_close(ev, status))
-
-    async def _finalize_and_notify_close(self, ev: Event, status: str, end_ts: float) -> None:
-        from telegram_bot import msg_event_close
-
-        loop = asyncio.get_running_loop()
-        try:
-            if self.collector is not None:
-                fut = loop.run_in_executor(None, self.collector.poll_fast, 5.0)
-                try:
-                    await asyncio.wait_for(asyncio.shield(fut), 3.0)
-                except Exception:
-                    pass
-            ev.cluster = compute_price_cluster(ev.liqs, self.cluster_bin_usd)
-            self._apply_pulse_analysis(ev, phase="close", now_ts=time.time())
-            self.db.upsert_event(ev.to_row())
-        except asyncio.CancelledError:
-            self._log_close(ev, status)
-            self._notify(self.tg_close, ev.is_night_mode, lambda: msg_event_close(ev, status))
-            raise
-        except Exception:
-            log.exception("finalize_and_notify_close failed")
         self._log_close(ev, status)
-        self._notify(self.tg_close, ev.is_night_mode, lambda: msg_event_close(ev, status))
+        self._notify(self.tg_close, ev.is_night_mode,
+                     lambda: msg_event_close(ev, status, tz_offset_hours=self.tz_offset))
+
+    def _checkpoint_feeds(self, now: float) -> None:
+        try:
+            self.state.feed_health.checkpoint(self.db, now)
+            self._last_feed_checkpoint = now
+        except Exception:
+            log.exception("failed to save feed coverage")
+
+    def _save_flow(self, event_id: str, phase: str, anchor: int) -> bool:
+        summary = trade_windows(self.state.trade_tapes, anchor, after=phase == "after")
+        try:
+            self.db.save_trade_flow(event_id, phase, anchor, json.dumps(summary))
+        except Exception:
+            log.exception("failed to save trade flow for %s (%s)", event_id, phase)
+            return False
+        return True
+
+    def _start_retest(self, ev: Event, end_ts: float) -> None:
+        minutes = min(60, int(self.cfg["scoring"].get("retest_minutes", 10)))
+        if minutes <= 0:
+            return
+        side = ev.analysis["dominant_side"]
+        # Anchor prices to the same instrument observed after the event.
+        reference = [l for l in ev.liqs if l.exchange == "binance" and l.symbol == "BTCUSDT"
+                     and l.side == side]
+        levels = compute_price_cluster(reference, self.cluster_bin_usd)
+        if not reference:
+            ev.analysis["retest"] = {"status": "unavailable", "reason": "缺少 Binance BTCUSDT 同侧强平价位"}
+            return
+        start = math.ceil(end_ts / 60) * 60
+        ev.analysis["retest"] = {
+            "status": "pending", "start_ts": start, "deadline_ts": start + minutes * 60,
+            "side": side, "market": "Binance BTCUSDT", "rebound_bps": 5.0,
+            "cluster_low": levels["cluster_low"], "cluster_high": levels["cluster_high"],
+            "extreme": levels["price_low"] if side == "LONG" else levels["price_high"],
+            "reference_close": ev.analysis.get("usdt_price_close"),
+        }
+
+    def _check_retests(self, now: float) -> None:
+        from telegram_bot import msg_event_retest
+
+        for event_id, (night, analysis) in list(self._retests.items()):
+            if now < analysis["retest"]["start_ts"] + 60:
+                continue
+            result = evaluate_retest(analysis["retest"], self.state, now)
+            if result is None:
+                continue
+            updated = {**analysis, "retest": result}
+            try:
+                self.db.update_event_analysis(event_id, json.dumps(updated, ensure_ascii=False))
+            except Exception:
+                log.exception("failed to save retest for %s", event_id)
+                continue
+            del self._retests[event_id]
+            log.info("BTC PULSE RETEST id=%s status=%s", event_id, result["status"])
+            if result["status"] in ("held", "invalidated") and now - result["result_ts"] <= 90:
+                muted = night or is_in_time_window(now, self.sleep_window, self.tz_offset)
+                self._notify(self.tg_close, muted, lambda: msg_event_retest(event_id, result))
 
     def _log_close(self, ev: Event, status: str) -> None:
-        dur = (ev.last_ts or 0.0) - (ev.started_at or 0.0)
+        dur = ev.closed_at - ev.triggered_at
         sc = ev.analysis.get("score")
         verdict = ev.analysis.get("verdict")
         fq = (ev.analysis.get("flush_quality") or {}).get("tag")
@@ -1893,14 +2060,8 @@ class BtcPulseDetector:
         except Exception:
             log.exception("database flush failed")
 
-    async def drain(self) -> None:
-        tasks = list(self._tasks)
-        for t in tasks:
-            t.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-
     def shutdown(self) -> None:
+        self._checkpoint_feeds(time.time())
         self.flush()
         if self.event:
             self._close("interrupted")

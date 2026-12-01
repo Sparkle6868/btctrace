@@ -19,6 +19,9 @@ DEFAULTS: dict = {
             "?streams=btcusd_perp@forceOrder/btcusd_perp@kline_1m"
         ),
         "spot_ws_url": "wss://stream.binance.com:443/ws/btcusdt@kline_1m",
+        "trade_flow_enabled": True,
+        "spot_trade_ws_url": "wss://stream.binance.com:443/ws/btcusdt@aggTrade",
+        "perp_trade_ws_url": "wss://fstream.binance.com/market/ws/btcusdt@aggTrade",
         "fapi_rest_url": "https://fapi.binance.com",
         "dapi_rest_url": "https://dapi.binance.com",
         "spot_rest_url": "https://api.binance.com",
@@ -86,6 +89,7 @@ DEFAULTS: dict = {
         # 触发前兆：脉冲前暖机评分（0~1）
         "precursor_lookback_minutes": 10.0,
         "precursor_liq_ref_usd": 500_000.0,
+        "retest_minutes": 10,
     },
     "storage": {
         "path": "btctrace.db",
@@ -318,6 +322,8 @@ PARAM_SPECS: tuple[ParamSpec, ...] = (
               "ratio", 0.0, 1.0, True, "平息比例(相对阈值)", "0.4 / 40%"),
     ParamSpec("quiet_seconds", "detection", ("quiet", "quiet_s"),
               "seconds", 1.0, 3600.0, False, "平息结束时长(秒)", "25 / 30s"),
+    ParamSpec("retest_minutes", "scoring", ("retest",),
+              "minutes", 0, 60, False, "收口复测时长(分钟，0=关闭)", "10 / 15 / 0"),
     ParamSpec("bedtime_report_time", "schedule", ("bedtime", "check_time"),
               "hhmm", 0.0, 0.0, False, "睡前挂树体检时间(UTC+8)", "01:00 / off"),
     ParamSpec("morning_report_time", "schedule", ("morning", "night_time"),
@@ -530,6 +536,14 @@ def fmt_usd(v: float) -> str:
     return f"{sign}${av:.0f}"
 
 
+def fmt_net_usd(value: float | None) -> str:
+    if value is None:
+        return "缺样"
+    if value == 0:
+        return "净额 $0"
+    return ("净买 " if value > 0 else "净卖 ") + fmt_usd(abs(value))
+
+
 def fmt_param_value(key: str, val) -> str:
     if key == "min_total_usd":
         return fmt_usd(float(val))
@@ -538,6 +552,8 @@ def fmt_param_value(key: str, val) -> str:
         return f"{int(v)}s" if v.is_integer() else f"{v:g}s"
     if key in ("baseline_minutes", "min_baseline_minutes"):
         return f"{int(val)}m"
+    if key == "retest_minutes":
+        return f"{int(val)}m" if val else "关闭 (0)"
     if key == "min_active_seconds":
         v = int(val)
         return "关闭 (0)" if v <= 0 else f"{v}s"
