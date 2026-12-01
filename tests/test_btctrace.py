@@ -188,6 +188,110 @@ class TestExhaustionAndClusters(unittest.TestCase):
         self.assertTrue(res_b["spot_dump_warning"])
         self.assertEqual(res_b["verdict"], "trend_danger")
 
+    def test_magnet_bands_split_above_short_and_below_long(self) -> None:
+        price = 60_000.0
+        liqs = [
+            # historical shorts above mark -> upper magnet
+            {"side": "SHORT", "price": 60_820.0, "notional_usd": 180_000.0},
+            {"side": "SHORT", "price": 60_860.0, "notional_usd": 220_000.0},
+            {"side": "SHORT", "price": 60_900.0, "notional_usd": 200_000.0},
+            # historical longs below mark -> lower magnet
+            {"side": "LONG", "price": 59_120.0, "notional_usd": 150_000.0},
+            {"side": "LONG", "price": 59_160.0, "notional_usd": 250_000.0},
+            {"side": "LONG", "price": 59_200.0, "notional_usd": 180_000.0},
+            # inside current pin range — must be ignored for magnets
+            {"side": "LONG", "price": 59_980.0, "notional_usd": 900_000.0},
+            {"side": "SHORT", "price": 60_020.0, "notional_usd": 800_000.0},
+        ]
+        bands = az.compute_magnet_bands(
+            liqs,
+            price,
+            bin_usd=50.0,
+            min_side_usd=200_000.0,
+            event_price_low=59_900.0,
+            event_price_high=60_100.0,
+        )
+        self.assertTrue(bands["upper_short"]["available"])
+        self.assertTrue(bands["lower_long"]["available"])
+        self.assertGreaterEqual(bands["upper_short"]["cluster_low"], 60_100.0)
+        self.assertLessEqual(bands["lower_long"]["cluster_high"], 59_900.0)
+
+    def test_precursor_and_flush_quality_labels(self) -> None:
+        now = 1_700_000_000.0
+        db = db_mod.Database(str(Path(self.tmp.name) / "pre.db"))
+        try:
+            # warm-up liquidations in the 10m precursor window
+            rows = [
+                (now - 500, "BTCUSDT", "USDT", "LONG", 60_200.0, 2.0, 120_000.0, "binance"),
+                (now - 400, "BTCUSDT", "USDT", "LONG", 60_150.0, 3.0, 180_000.0, "binance"),
+                (now - 300, "BTCUSDT", "USDT", "LONG", 60_100.0, 4.0, 240_000.0, "bybit"),
+            ]
+            db.insert_liquidations(rows)
+
+            st = col.MarketState()
+            st.record_oi_snapshot(now - 900, 80_000.0, 20_000.0, 30_000.0)
+            st.record_oi_snapshot(now - 60, 80_400.0, 20_100.0, 30_100.0)  # rising into trigger
+            with st._lock:
+                st.usdt_basis_pct = -0.05
+                st.coinbase_premium_pct = -0.04
+            cur_min = int(now // 60)
+            for m in range(cur_min - 9, cur_min + 1):
+                st.klines.upsert(
+                    "SPOT",
+                    col.Bar1m(m, 60500, 60550, 60100, 60200, 1_500_000.0, 500_000.0, -500_000.0),
+                )
+                st.klines.upsert(
+                    "USDT",
+                    col.Bar1m(m, 60500, 60550, 60050, 60150, 3_000_000.0, 900_000.0, -1_200_000.0),
+                )
+
+            pre = az.evaluate_precursor(st, db, self.cfg, now_ts=now, event_started_at=now)
+            self.assertGreaterEqual(pre["score"], 0.20)
+            self.assertIn(pre["label"], ("中等铺垫", "强铺垫", "偏弱铺垫"))
+
+            open_snap = {
+                "oi_change_pct": 0.12,
+                "trend_warning": True,
+                "spot_dump_warning": True,
+                "spot_delta_5m": -2_000_000.0,
+                "perp_delta_5m": -8_000_000.0,
+            }
+            # turned: open +OI -> close -OI without spot lead
+            close_turned = {
+                "dominant_side": "LONG",
+                "oi_change_pct": -0.20,
+                "trend_warning": False,
+                "spot_dump_warning": False,
+                "spot_delta_5m": 200_000.0,
+                "perp_delta_5m": -1_000_000.0,
+            }
+            fq1 = az.evaluate_flush_quality(open_snap, close_turned)
+            self.assertEqual(fq1["tag"], "turned_flush")
+
+            close_fake = {
+                "dominant_side": "LONG",
+                "oi_change_pct": 0.10,
+                "trend_warning": True,
+                "spot_dump_warning": True,
+                "spot_delta_5m": -2_500_000.0,
+                "perp_delta_5m": -9_000_000.0,
+            }
+            fq2 = az.evaluate_flush_quality(open_snap, close_fake)
+            self.assertEqual(fq2["tag"], "fake_flush")
+
+            close_true = {
+                "dominant_side": "LONG",
+                "oi_change_pct": -0.40,
+                "trend_warning": False,
+                "spot_dump_warning": False,
+                "spot_delta_5m": 500_000.0,
+                "perp_delta_5m": -2_000_000.0,
+            }
+            fq3 = az.evaluate_flush_quality({"oi_change_pct": -0.10, "trend_warning": False}, close_true)
+            self.assertEqual(fq3["tag"], "true_flush")
+        finally:
+            db.close()
+
 
 class TestBedtimeAndMorningReports(unittest.TestCase):
     def setUp(self) -> None:
@@ -770,6 +874,10 @@ class TestMultiExchangeAndSafetyNet(unittest.TestCase):
                 open_txt = tg.msg_event_open(det.event, det.window_s)
                 self.assertIn("分所爆仓", open_txt)
                 self.assertIn("三所共振", open_txt)
+                self.assertIn("参考磁力带", open_txt)
+                self.assertIn("前兆", open_txt)
+                self.assertIn("precursor", res)
+                self.assertIn("magnets", res)
             finally:
                 det.shutdown()
                 db.close()

@@ -3,9 +3,12 @@
 核心模块：
 1. compute_price_cluster : 统计强平单价格密集区（支撑/阻力真空带）
 2. evaluate_exhaustion   : 计算 0~100 接针衰竭评分（ΔOI + Spot/Perp CVD + 基差 + 币本位 + 情绪）
-3. build_bedtime_checkup : 01:00 睡前「挂树风险体检」（7d OI 分位 + 4h 现货/合约背离 + 多空比劈叉 + 费率）
-4. build_morning_report  : 07:00 晨间「夜间复盘与拆对冲指南」（现货真趋势 vs 合约洗盘出清）
-5. BtcPulseDetector      : BTC 专属滑动窗口脉冲检测（金额 + 秒级脉冲密度双触发 + 日夜分档）
+3. compute_magnet_bands  : 历史多空强平分侧聚类 → 上方空/下方多参考磁力带
+4. evaluate_precursor    : 触发前暖机前兆分（0~1）
+5. evaluate_flush_quality: 收口出清质量研判（开→收演变）
+6. build_bedtime_checkup : 01:00 睡前「挂树风险体检」
+7. build_morning_report  : 07:00 晨间「夜间复盘与拆对冲指南」
+8. BtcPulseDetector      : BTC 专属滑动窗口脉冲检测
 """
 from __future__ import annotations
 
@@ -334,6 +337,417 @@ def evaluate_exhaustion(
         },
         "reasons": reasons,
     }
+
+
+# --------------------------------------------------------------------------
+# 3. 参考磁力带：历史多空强平分侧聚类（上方空 / 下方多）
+# --------------------------------------------------------------------------
+def _empty_magnet_side(reason: str = "数据不足") -> dict:
+    return {
+        "cluster_low": None,
+        "cluster_high": None,
+        "cluster_usd": 0.0,
+        "cluster_share_pct": 0.0,
+        "side_usd": 0.0,
+        "available": False,
+        "reason": reason,
+    }
+
+
+def compute_magnet_bands(
+    liqs: Sequence,
+    price_now: float | None,
+    *,
+    bin_usd: float = 50.0,
+    min_side_usd: float = 200_000.0,
+    event_price_low: float | None = None,
+    event_price_high: float | None = None,
+) -> dict:
+    """用历史强平分侧聚类估计下一扫参考带。
+
+    - 上方空单带：现价（及本针上沿）之上的 SHORT 强平密集区
+    - 下方多单带：现价（及本针下沿）之下的 LONG 强平密集区
+    故意避开本针已爆区间，避免和「强平密集带」重复。
+    """
+    if price_now is None or price_now <= 0:
+        empty = _empty_magnet_side("无现价")
+        return {
+            "upper_short": dict(empty),
+            "lower_long": dict(empty),
+            "price_now": price_now,
+            "lookback_used": False,
+        }
+
+    above_floor = max(float(price_now), float(event_price_high or price_now))
+    below_ceil = min(float(price_now), float(event_price_low or price_now))
+
+    upper_items = []
+    lower_items = []
+    for x in liqs:
+        if isinstance(x, dict) or hasattr(x, "keys"):
+            side = str(x["side"])
+            price = float(x["price"] or 0)
+            usd = float(x["notional_usd"] or 0)
+        else:
+            side = str(x.side)
+            price = float(x.price or 0)
+            usd = float(x.notional_usd or 0)
+        if price <= 0 or usd <= 0:
+            continue
+        if side == "SHORT" and price > above_floor:
+            upper_items.append(x)
+        elif side == "LONG" and price < below_ceil:
+            lower_items.append(x)
+
+    def _side_band(items: list, label_empty: str) -> dict:
+        side_usd = 0.0
+        for x in items:
+            if isinstance(x, dict) or hasattr(x, "keys"):
+                side_usd += float(x["notional_usd"] or 0)
+            else:
+                side_usd += float(x.notional_usd or 0)
+        if side_usd < float(min_side_usd):
+            out = _empty_magnet_side(label_empty if not items else f"样本不足({fmt_usd(side_usd)})")
+            out["side_usd"] = side_usd
+            return out
+        cl = compute_price_cluster(items, bin_usd=bin_usd)
+        if cl.get("cluster_low") is None:
+            out = _empty_magnet_side(label_empty)
+            out["side_usd"] = side_usd
+            return out
+        return {
+            "cluster_low": cl["cluster_low"],
+            "cluster_high": cl["cluster_high"],
+            "cluster_usd": cl["cluster_usd"],
+            "cluster_share_pct": cl["cluster_share_pct"],
+            "side_usd": side_usd,
+            "available": True,
+            "reason": "",
+        }
+
+    return {
+        "upper_short": _side_band(upper_items, "上方空单样本不足"),
+        "lower_long": _side_band(lower_items, "下方多单样本不足"),
+        "price_now": float(price_now),
+        "above_floor": above_floor,
+        "below_ceil": below_ceil,
+        "lookback_used": True,
+    }
+
+
+def build_magnet_bands(
+    db: Database | None,
+    state: MarketState,
+    cfg: dict,
+    now_ts: float | None = None,
+    *,
+    event_price_low: float | None = None,
+    event_price_high: float | None = None,
+    end_ts: float | None = None,
+) -> dict:
+    """从 SQLite 历史强平拉取并计算参考磁力带。"""
+    now = time.time() if now_ts is None else now_ts
+    sc = cfg.get("scoring", {})
+    det = cfg.get("detection", {})
+    lookback_h = float(sc.get("magnet_lookback_hours", 6.0))
+    min_side = float(sc.get("magnet_min_side_usd", 200_000.0))
+    bin_usd = float(det.get("cluster_bin_usd", 50.0))
+    price_now = state.current_price()
+    cutoff_end = float(end_ts if end_ts is not None else now)
+    start_ts = cutoff_end - max(0.25, lookback_h) * 3600.0
+
+    if db is None:
+        empty = compute_magnet_bands([], price_now, bin_usd=bin_usd, min_side_usd=min_side)
+        empty["lookback_hours"] = lookback_h
+        return empty
+
+    rows = db.get_liquidations_range(start_ts, cutoff_end)
+    bands = compute_magnet_bands(
+        rows,
+        price_now,
+        bin_usd=bin_usd,
+        min_side_usd=min_side,
+        event_price_low=event_price_low,
+        event_price_high=event_price_high,
+    )
+    bands["lookback_hours"] = lookback_h
+    bands["sample_n"] = len(rows)
+    return bands
+
+
+# --------------------------------------------------------------------------
+# 4. 触发前兆分（脉冲开仓前暖机，0~1）
+# --------------------------------------------------------------------------
+def evaluate_precursor(
+    state: MarketState,
+    db: Database | None,
+    cfg: dict,
+    now_ts: float | None = None,
+    *,
+    event_started_at: float | None = None,
+) -> dict:
+    """评估触发前 N 分钟的暖机强度。高前兆更偏顺势浪，低前兆更偏突发出清针。"""
+    now = time.time() if now_ts is None else now_ts
+    sc = cfg.get("scoring", {})
+    lookback_m = max(2.0, float(sc.get("precursor_lookback_minutes", 10.0)))
+    liq_ref = max(50_000.0, float(sc.get("precursor_liq_ref_usd", 500_000.0)))
+    oi_build_warn = float(sc.get("oi_build_warn_pct", 0.15))
+    basis_full = float(sc.get("basis_overshoot_pct", 0.06))
+    cb_bear = float(sc.get("cb_premium_bear_pct", -0.05))
+    cb_bull = float(sc.get("cb_premium_bull_pct", 0.03))
+
+    end_ts = float(event_started_at if event_started_at is not None else now)
+    start_ts = end_ts - lookback_m * 60.0
+
+    pre_liq_usd = 0.0
+    if db is not None:
+        for r in db.get_liquidations_range(start_ts, end_ts):
+            pre_liq_usd += float(r["notional_usd"] or 0)
+    dim_liq = _clamp01(pre_liq_usd / liq_ref)
+
+    oi_start, oi_end, _oi_btc, oi_pct = state.global_oi_delta(start_ts)
+    dim_oi = 0.0
+    if oi_pct is not None and oi_pct > 0:
+        dim_oi = _clamp01(oi_pct / max(0.05, oi_build_warn * 2.0))
+
+    flow = state.klines.window_flow(max(2, int(round(lookback_m))), end_ts)
+    spot_d = float(flow.get("spot_delta_usd") or 0.0)
+    perp_d = float(flow.get("perp_delta_usd") or 0.0)
+    # 多头爆仓前兆：现货/合约净卖；空头轧空前兆：净买。用绝对值取「方向压力」并偏好合约。
+    pressure = max(0.0, -min(spot_d, 0.0)) * 0.35 + max(0.0, -min(perp_d, 0.0)) * 0.65
+    # 若合约在大举买入而现货也追，同样算压力（轧空预热）
+    squeeze = max(0.0, max(spot_d, 0.0)) * 0.35 + max(0.0, max(perp_d, 0.0)) * 0.65
+    flow_pressure = max(pressure, squeeze)
+    dim_flow = _clamp01(flow_pressure / 8_000_000.0)
+
+    with state._lock:
+        basis = state.usdt_basis_pct
+        cb_prem = state.coinbase_premium_pct
+    dim_tape = 0.0
+    if basis is not None:
+        # 贴水加深或升水过大都算盘口已热
+        dim_tape = max(dim_tape, _clamp01(abs(basis) / max(0.01, basis_full)))
+    if cb_prem is not None:
+        if cb_prem <= 0:
+            dim_tape = max(dim_tape, _clamp01((-cb_prem) / max(0.01, abs(cb_bear))))
+        else:
+            dim_tape = max(dim_tape, _clamp01(cb_prem / max(0.01, cb_bull * 2.0)))
+
+    # 权重：强平预热 0.35 + OI 增仓 0.30 + 主动流 0.20 + 盘口 0.15
+    score = round(
+        min(1.0, 0.35 * dim_liq + 0.30 * dim_oi + 0.20 * dim_flow + 0.15 * dim_tape),
+        2,
+    )
+    if score < 0.20:
+        label = "偏弱铺垫"
+        hint = "触发前暖机弱，更偏突发出清针"
+    elif score < 0.45:
+        label = "中等铺垫"
+        hint = "触发前已有一定加压，需结合衰竭分判断"
+    else:
+        label = "强铺垫"
+        hint = "触发前已持续加压，更偏顺势浪/假出清风险"
+
+    reasons = [
+        f"前{lookback_m:.0f}m强平 {fmt_usd(pre_liq_usd)}",
+    ]
+    if oi_pct is not None:
+        reasons.append(f"OI {oi_pct:+.2f}%")
+    reasons.append(f"现货净买 {fmt_usd(spot_d)}")
+    reasons.append(f"合约净买 {fmt_usd(perp_d)}")
+    if basis is not None:
+        reasons.append(f"基差 {basis:+.3f}%")
+    if cb_prem is not None:
+        reasons.append(f"CB {cb_prem:+.3f}%")
+
+    return {
+        "score": score,
+        "label": label,
+        "hint": hint,
+        "lookback_minutes": lookback_m,
+        "pre_liq_usd": pre_liq_usd,
+        "oi_change_pct": oi_pct,
+        "spot_delta_usd": spot_d,
+        "perp_delta_usd": perp_d,
+        "dims": {
+            "liq": round(dim_liq, 2),
+            "oi": round(dim_oi, 2),
+            "flow": round(dim_flow, 2),
+            "tape": round(dim_tape, 2),
+        },
+        "reasons": reasons,
+    }
+
+
+# --------------------------------------------------------------------------
+# 5. 收口出清质量研判（开→收演变）
+# --------------------------------------------------------------------------
+def evaluate_flush_quality(open_snap: dict | None, close_a: dict) -> dict:
+    """对比开仓快照与收口分析，给出真/假出清与中途转向等标签。"""
+    close_oi = close_a.get("oi_change_pct")
+    close_spot = close_a.get("spot_delta_5m")
+    close_perp = close_a.get("perp_delta_5m")
+    close_trend = bool(close_a.get("trend_warning"))
+    close_spot_dump = bool(close_a.get("spot_dump_warning"))
+    dominant = close_a.get("dominant_side") or "LONG"
+
+    open_oi = None
+    open_trend = False
+    if open_snap:
+        open_oi = open_snap.get("oi_change_pct")
+        open_trend = bool(open_snap.get("trend_warning"))
+
+    spot_lead = False
+    if dominant == "LONG":
+        spot_lead = (close_spot is not None and close_spot <= -1_000_000.0) or close_spot_dump
+        perp_still_dump = close_perp is not None and close_perp <= -3_000_000.0
+        oi_flushed = close_oi is not None and close_oi <= -0.15
+        oi_building = close_oi is not None and close_oi >= 0.05
+    else:
+        spot_lead = (close_spot is not None and close_spot >= 1_000_000.0) or close_spot_dump
+        perp_still_dump = close_perp is not None and close_perp >= 3_000_000.0
+        oi_flushed = close_oi is not None and close_oi <= -0.15
+        oi_building = close_oi is not None and close_oi >= 0.05
+
+    turned = (
+        open_oi is not None
+        and close_oi is not None
+        and open_oi >= 0.05
+        and close_oi <= -0.05
+    )
+    stayed_fake = (
+        open_oi is not None
+        and close_oi is not None
+        and open_oi >= 0.0
+        and close_oi >= 0.0
+    ) or (close_trend and not oi_flushed)
+
+    if turned and not spot_lead:
+        tag = "turned_flush"
+        badge = "🔄 中途转向 · 开增仓→收出清"
+        note = (
+            f"开仓 ΔOI {open_oi:+.2f}% → 收口 {close_oi:+.2f}%，杠杆已开始净流出"
+            if open_oi is not None and close_oi is not None
+            else "开仓偏增仓，收口已转为出清"
+        )
+        advice = "浪潮后半段出现去杠杆迹象，勿用开仓禁区结论一刀切；可观察密集区是否企稳后再评估左侧。"
+    elif oi_flushed and not spot_lead and not close_trend:
+        tag = "true_flush"
+        badge = "✅ 真出清 · 杠杆回落"
+        note = (
+            f"收口全网 ΔOI {close_oi:+.2f}%，现货未持续领砸"
+            if close_oi is not None
+            else "持仓净下降且现货态度尚可"
+        )
+        advice = "出清证据偏向有效，可关注强平密集区/下方磁力带附近的左侧博弈（仍需二次确认）。"
+    elif oi_building or (close_trend and (spot_lead or perp_still_dump)) or stayed_fake:
+        tag = "fake_flush"
+        badge = "⚠️ 假出清 / 跌不停"
+        parts = []
+        if close_oi is not None:
+            parts.append(f"ΔOI {close_oi:+.2f}%")
+        if close_perp is not None:
+            parts.append(f"合约5m {fmt_usd(close_perp)}")
+        if close_spot is not None:
+            parts.append(f"现货5m {fmt_usd(close_spot)}")
+        note = " · ".join(parts) if parts else "OI 未降或主动流仍顺势推进"
+        advice = "OI 未实质回落或现货/合约仍在顺势砸盘，警惕二次插针；偏右侧顺势，严禁盲目左侧接刀。"
+    else:
+        tag = "local_sweep"
+        badge = "🟡 局部扫损 · 证据不足"
+        note = "出清与顺势证据都不充分，更像局部止损潮"
+        advice = "多看少动，等待回踩/反抽确认后再决定是否接针。"
+
+    return {
+        "tag": tag,
+        "badge": badge,
+        "note": note,
+        "advice": advice,
+        "open_oi_change_pct": open_oi,
+        "close_oi_change_pct": close_oi,
+        "open_trend_warning": open_trend,
+        "close_trend_warning": close_trend,
+    }
+
+
+def _open_analysis_snapshot(analysis: dict) -> dict:
+    """开仓时冻结关键字段，供收口出清质量对比。"""
+    keys = (
+        "score",
+        "verdict",
+        "badge",
+        "trend_warning",
+        "spot_dump_warning",
+        "oi_change_pct",
+        "oi_change_btc",
+        "spot_delta_5m",
+        "perp_delta_5m",
+        "basis_pct",
+        "cb_premium_pct",
+        "precursor",
+    )
+    return {k: analysis.get(k) for k in keys if k in analysis}
+
+
+def enrich_pulse_analysis(
+    event_summary: dict,
+    state: MarketState,
+    cfg: dict,
+    *,
+    db: Database | None = None,
+    ref_oi_btc: float | None = None,
+    ref_oi_tuple: tuple[float | None, float | None, float | None] | None = None,
+    now_ts: float | None = None,
+    phase: str = "open",
+    open_snapshot: dict | None = None,
+    event_price_low: float | None = None,
+    event_price_high: float | None = None,
+) -> dict:
+    """统一组装脉冲开/收口分析：衰竭分 + 磁力带 + 前兆 +（收口）出清质量。"""
+    now = time.time() if now_ts is None else now_ts
+    analysis = evaluate_exhaustion(
+        event_summary,
+        state,
+        cfg,
+        ref_oi_btc=ref_oi_btc,
+        ref_oi_tuple=ref_oi_tuple,
+        now_ts=now,
+    )
+
+    magnets = build_magnet_bands(
+        db,
+        state,
+        cfg,
+        now_ts=now,
+        event_price_low=event_price_low,
+        event_price_high=event_price_high,
+        end_ts=float(event_summary.get("started_at") or now),
+    )
+    analysis["magnets"] = magnets
+
+    if phase == "open" or not open_snapshot or not open_snapshot.get("precursor"):
+        precursor = evaluate_precursor(
+            state,
+            db,
+            cfg,
+            now_ts=now,
+            event_started_at=float(event_summary.get("started_at") or now),
+        )
+    else:
+        precursor = open_snapshot.get("precursor") or {}
+    analysis["precursor"] = precursor
+
+    if phase == "close":
+        fq = evaluate_flush_quality(open_snapshot, analysis)
+        analysis["flush_quality"] = fq
+        # 收口建议优先采用出清质量研判
+        if fq.get("advice"):
+            analysis["advice"] = fq["advice"]
+        analysis["open_snapshot"] = open_snapshot
+    else:
+        analysis["open_snapshot"] = _open_analysis_snapshot(analysis)
+
+    return analysis
 
 
 # --------------------------------------------------------------------------
@@ -934,6 +1348,7 @@ class Event:
         self.ref_oi_tuple = ref_oi_tuple
         self.cluster: dict = {}
         self.analysis: dict = {}
+        self.open_snapshot: dict | None = None
 
     def add(self, l: Liq) -> None:
         if self.started_at is None:
@@ -1334,21 +1749,35 @@ class BtcPulseDetector:
             loop = None
 
         if loop is not None and self.collector is not None:
-            ev.analysis = evaluate_exhaustion(
-                ev.summary_dict(), self.state, self.cfg,
-                ref_oi_btc=ref_oi, ref_oi_tuple=ref_oi_tuple, now_ts=now,
-            )
+            self._apply_pulse_analysis(ev, phase="open", now_ts=now)
             self.db.upsert_event(ev.to_row())
             task = loop.create_task(self._enrich_and_notify_open(ev, now))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
         else:
-            ev.analysis = evaluate_exhaustion(
-                ev.summary_dict(), self.state, self.cfg,
-                ref_oi_btc=ref_oi, ref_oi_tuple=ref_oi_tuple, now_ts=now,
-            )
+            self._apply_pulse_analysis(ev, phase="open", now_ts=now)
             self.db.upsert_event(ev.to_row())
             self._notify(self.tg_open, ev.is_night_mode, lambda: msg_event_open(ev, self.window_s))
+
+    def _apply_pulse_analysis(self, ev: Event, *, phase: str, now_ts: float) -> None:
+        """开/收口统一enrich：衰竭分 + 磁力带 + 前兆 +（收口）出清质量。"""
+        c = ev.cluster or {}
+        analysis = enrich_pulse_analysis(
+            ev.summary_dict(),
+            self.state,
+            self.cfg,
+            db=self.db,
+            ref_oi_btc=ev.ref_oi_btc,
+            ref_oi_tuple=ev.ref_oi_tuple,
+            now_ts=now_ts,
+            phase=phase,
+            open_snapshot=ev.open_snapshot,
+            event_price_low=c.get("price_low"),
+            event_price_high=c.get("price_high"),
+        )
+        ev.analysis = analysis
+        if phase == "open":
+            ev.open_snapshot = analysis.get("open_snapshot") or _open_analysis_snapshot(analysis)
 
     async def _enrich_and_notify_open(self, ev: Event, open_ts: float) -> None:
         from telegram_bot import msg_event_open
@@ -1365,14 +1794,7 @@ class BtcPulseDetector:
                     log.debug("open fast REST poll error: %s", e)
             if ev.status == "open":
                 ev.cluster = compute_price_cluster(ev.liqs, self.cluster_bin_usd)
-                ev.analysis = evaluate_exhaustion(
-                    ev.summary_dict(),
-                    self.state,
-                    self.cfg,
-                    ref_oi_btc=ev.ref_oi_btc,
-                    ref_oi_tuple=ev.ref_oi_tuple,
-                    now_ts=time.time(),
-                )
+                self._apply_pulse_analysis(ev, phase="open", now_ts=time.time())
                 self.db.upsert_event(ev.to_row())
             self._notify(self.tg_open, ev.is_night_mode, lambda: msg_event_open(ev, self.window_s))
         except asyncio.CancelledError:
@@ -1396,14 +1818,7 @@ class BtcPulseDetector:
                 self.db.add_timeline(ev.pending)
                 ev.pending.clear()
             ev.cluster = compute_price_cluster(ev.liqs, self.cluster_bin_usd)
-            ev.analysis = evaluate_exhaustion(
-                ev.summary_dict(),
-                self.state,
-                self.cfg,
-                ref_oi_btc=ev.ref_oi_btc,
-                ref_oi_tuple=ev.ref_oi_tuple,
-                now_ts=end_ts,
-            )
+            self._apply_pulse_analysis(ev, phase="close", now_ts=end_ts)
             self.db.upsert_event(ev.to_row())
         except Exception:
             log.exception("failed to finalize event %s", ev.id)
@@ -1433,14 +1848,7 @@ class BtcPulseDetector:
                 except Exception:
                     pass
             ev.cluster = compute_price_cluster(ev.liqs, self.cluster_bin_usd)
-            ev.analysis = evaluate_exhaustion(
-                ev.summary_dict(),
-                self.state,
-                self.cfg,
-                ref_oi_btc=ev.ref_oi_btc,
-                ref_oi_tuple=ev.ref_oi_tuple,
-                now_ts=time.time(),
-            )
+            self._apply_pulse_analysis(ev, phase="close", now_ts=time.time())
             self.db.upsert_event(ev.to_row())
         except asyncio.CancelledError:
             self._log_close(ev, status)
@@ -1455,8 +1863,9 @@ class BtcPulseDetector:
         dur = (ev.last_ts or 0.0) - (ev.started_at or 0.0)
         sc = ev.analysis.get("score")
         verdict = ev.analysis.get("verdict")
+        fq = (ev.analysis.get("flush_quality") or {}).get("tag")
         log.warning(
-            "✅ BTC PULSE %s id=%s dur=%.0fs total=%s peak=%s score=%s verdict=%s",
+            "✅ BTC PULSE %s id=%s dur=%.0fs total=%s peak=%s score=%s verdict=%s flush=%s",
             status.upper(),
             ev.id,
             dur,
@@ -1464,6 +1873,7 @@ class BtcPulseDetector:
             fmt_usd(ev.peak),
             sc,
             verdict,
+            fq or "-",
         )
 
     def flush(self, now: float | None = None) -> None:

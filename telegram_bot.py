@@ -662,6 +662,32 @@ def _format_analysis_lines(ev: Event) -> list[str]:
     if c.get("cluster_low") is not None:
         lines.append(f"🧱 {md('强平密集带')}: *{md(_fmt_cluster(c))}*")
 
+    magnets = a.get("magnets") or {}
+    up = magnets.get("upper_short") or {}
+    lo = magnets.get("lower_long") or {}
+    if magnets:
+        lookback_h = magnets.get("lookback_hours")
+        lb = f"{lookback_h:.0f}h" if lookback_h is not None else ""
+        lines.append(f"🧲 {md('参考磁力带')}{md(f' ({lb})' if lb else '')}:")
+        if up.get("available"):
+            lines.append(f"• {md('上方空单')}: *{md(_fmt_cluster(up))}*")
+        else:
+            lines.append(f"• {md('上方空单')}: {md(up.get('reason') or '数据不足')}")
+        if lo.get("available"):
+            lines.append(f"• {md('下方多单')}: *{md(_fmt_cluster(lo))}*")
+        else:
+            lines.append(f"• {md('下方多单')}: {md(lo.get('reason') or '数据不足')}")
+
+    precursor = a.get("precursor") or {}
+    pre_score = precursor.get("score")
+    if pre_score is not None:
+        pre_lbl = str(precursor.get("label") or "")
+        pre_hint = str(precursor.get("hint") or "")
+        lines.append(
+            f"🌪 {md('前兆')}: *{md(f'{pre_score:.2f}')}* "
+            f"\\({md(pre_lbl)}\\) {md(pre_hint)}"
+        )
+
     oi_chg_btc = a.get("oi_change_btc")
     oi_chg_pct = a.get("oi_change_pct")
     if oi_chg_btc is not None and oi_chg_pct is not None:
@@ -689,6 +715,12 @@ def _format_analysis_lines(ev: Event) -> list[str]:
         meta_parts.append(f"散户比 {gl:.2f}")
     if meta_parts:
         lines.append(f"🌡 {md('盘口情绪')}: {md(' · '.join(meta_parts))}")
+
+    fq = a.get("flush_quality") or {}
+    if fq.get("badge"):
+        lines.append(f"🧪 {md('出清质量')}: *{md(fq['badge'])}*")
+        if fq.get("note"):
+            lines.append(f"   {md(fq['note'])}")
 
     if a.get("advice"):
         lines.append(f"💡 {md(a['advice'])}")
@@ -1006,6 +1038,8 @@ def msg_readme() -> str:
         f"• {md('🟢 左侧关注 (≥65分)：全网 OI 实质下降且现货承接/CB 正溢价，适合关注密集区企稳后的左侧博弈')}",
         f"• {md('🟡 中性观察：证据尚不充分，建议等二次回踩确认')}",
         f"• {md('🔴 左侧禁区：爆仓同时全网 OI 逆势增仓或美盘负溢价出货，严禁盲目接飞刀')}",
+        f"• {md('🧲 参考磁力带：历史多空强平分侧聚类（上方空单 / 下方多单），与本针密集带分开展示')}",
+        f"• {md('🌪 前兆分：触发前暖机强度；收口另给出清质量（真出清 / 假出清 / 中途转向）')}",
         "",
         f"3️⃣ *{md('过夜风控与拆对冲闭环（UTC+8 作息）')}*",
         f"• `/check` \\({md('01:00 自动推送')}\\): {md('睡前「挂树风险」体检，结合三所 7d OI 分位、CB 溢价趋势与散户拥挤度，提示空仓还是留对冲')}",

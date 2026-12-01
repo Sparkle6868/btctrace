@@ -680,6 +680,26 @@ def _print_replay(db: Database, ev, tl: list, max_rows: int, cfg: dict) -> None:
         if analysis.get("cb_premium_pct") is not None:
             print(f" CB Premium   : {analysis['cb_premium_pct']:+.3f}%")
         print(f" 5m CVD       : Spot {fmt_usd(analysis.get('spot_delta_5m') or 0)}  |  Perp {fmt_usd(analysis.get('perp_delta_5m') or 0)}")
+        pre = analysis.get("precursor") or {}
+        if pre.get("score") is not None:
+            print(f" Precursor    : {pre['score']:.2f} ({pre.get('label') or '-'})  {pre.get('hint') or ''}")
+        mags = analysis.get("magnets") or {}
+        up = mags.get("upper_short") or {}
+        lo = mags.get("lower_long") or {}
+        if mags:
+            if up.get("available"):
+                print(f" Magnet Upper : ${up['cluster_low']:,.0f} ~ ${up['cluster_high']:,.0f}  ({fmt_usd(up.get('cluster_usd') or 0)})")
+            else:
+                print(f" Magnet Upper : {up.get('reason') or 'n/a'}")
+            if lo.get("available"):
+                print(f" Magnet Lower : ${lo['cluster_low']:,.0f} ~ ${lo['cluster_high']:,.0f}  ({fmt_usd(lo.get('cluster_usd') or 0)})")
+            else:
+                print(f" Magnet Lower : {lo.get('reason') or 'n/a'}")
+        fq = analysis.get("flush_quality") or {}
+        if fq.get("badge"):
+            print(f" Flush Quality: {fq['badge']}")
+            if fq.get("note"):
+                print(f"               {fq['note']}")
         print(f" Advice       : {analysis.get('advice')}")
 
     cluster = compute_price_cluster(tl, float(cfg["detection"].get("cluster_bin_usd", 50.0)))

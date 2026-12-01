@@ -80,6 +80,12 @@ DEFAULTS: dict = {
         "retail_crowded_short": 0.65,
         "cb_premium_bull_pct": 0.03,
         "cb_premium_bear_pct": -0.05,
+        # 参考磁力带：历史 N 小时多空强平分侧聚类（上方空 / 下方多）
+        "magnet_lookback_hours": 6.0,
+        "magnet_min_side_usd": 200_000.0,
+        # 触发前兆：脉冲前暖机评分（0~1）
+        "precursor_lookback_minutes": 10.0,
+        "precursor_liq_ref_usd": 500_000.0,
     },
     "storage": {
         "path": "btctrace.db",

@@ -71,6 +71,10 @@ scoring:
   retail_crowded_short: 0.65        # 散户多空比做空过热警戒线
   cb_premium_bull_pct: 0.03         # Coinbase 正溢价（美国现货吸筹）参考阈值
   cb_premium_bear_pct: -0.05        # Coinbase 负溢价（美国机构抛压）参考阈值
+  magnet_lookback_hours: 6.0        # 参考磁力带回看小时数（历史多空强平分侧聚类）
+  magnet_min_side_usd: 200_000      # 单侧历史强平合计低於此值则该侧磁力带显示「数据不足」
+  precursor_lookback_minutes: 10.0  # 触发前兆回看分钟数（脉冲开仓前暖机窗）
+  precursor_liq_ref_usd: 500_000    # 前兆窗内累计强平达此金额视为强平预热满分
 
 storage:
   path: btctrace.db
