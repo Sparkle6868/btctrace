@@ -921,7 +921,7 @@ def cmd_test_telegram(cfg: dict) -> int:
     ok = n.deliver(
         "\n".join([
             "🧪 *BTCTrace 测试讯息*",
-            "如果你能看到这条讯息，说明你的 BTC 专属监控 Bot 已就绪。✅",
+            "BTCTrace 的 Telegram 测试通知已送达。✅",
         ])
     )
     n.close(1)

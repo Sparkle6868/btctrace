@@ -267,15 +267,15 @@ def evaluate_exhaustion(
             evidence.append(f"Coinbase 溢价 {cb_prem:+.3f}%")
         if not trend_warning:
             evidence.append("OI 缺样，增仓待确认" if oi_change_pct is None else "OI 未达到增仓阈值")
-        badge = "🔴 左侧禁区 · " + ("OI 增仓" if trend_warning else "现货同向")
+        badge = "🔴 逆势反转证据弱"
         advice = " · ".join(evidence)
     elif score >= 65.0 and oi_change_pct is not None and oi_change_pct < 0:
         verdict = "reversal_watch"
-        badge = "🟢 左侧关注 · 杠杆出清针"
+        badge = "🟢 可比持仓回落"
         advice = "可比 OI 回落且有其他出清证据，后续观察本次强平区是否守住。"
     else:
         verdict = "neutral"
-        badge = "🟡 中性观察 · 分歧震荡针"
+        badge = "🟡 出清证据有限"
         advice = "出清证据尚不充分（可能为局部扫损或现货态度不明），建议多看少动，等待二次回踩确认。"
 
     reasons: list[str] = [resonance_tag]
@@ -639,9 +639,9 @@ def evaluate_flush_quality(open_snap: dict | None, close_a: dict) -> dict:
         tag = "turned_flush"
         badge = "🔄 中途转向 · 开增仓→收出清"
         note = (
-            f"开仓 ΔOI {open_oi:+.2f}% → 收口 {close_oi:+.2f}%，杠杆已开始净流出"
+            f"触发时 ΔOI {open_oi:+.2f}% → 收口 {close_oi:+.2f}%，杠杆已开始净流出"
             if open_oi is not None and close_oi is not None
-            else "开仓偏增仓，收口已转为出清"
+            else "触发时偏增仓，收口已转为出清"
         )
         advice = "浪潮后半段出现去杠杆迹象，勿用开仓禁区结论一刀切；可观察密集区是否企稳后再评估左侧。"
     elif oi_flushed and spot_covered and not spot_lead and not close_trend:
@@ -754,14 +754,19 @@ def evaluate_retest(retest: dict, state: MarketState, now: float, *, recovered=(
 
 RETEST_STATUS_LABELS = {
     "pending": "观察中", "held": "回踩守住", "invalidated": "极值失守",
-    "expired": "到时无有效复测", "insufficient": "分钟行情缺样", "unavailable": "无同市场参考价位",
+    "expired": "窗口结束，未出现有效复测", "insufficient": "分钟行情缺样，无法判定",
+    "unavailable": "无 Binance BTCUSDT 同侧价位，未启动复测",
 }
 
 
 def event_retest_label(retest: dict) -> str:
-    if retest["status"] == "held" and retest.get("side") == "SHORT":
-        return "反抽受阻"
-    return RETEST_STATUS_LABELS.get(retest["status"], retest["status"])
+    if retest["status"] == "held":
+        return {"SHORT": "反抽受阻", "LONG": "回踩守住"}.get(retest.get("side"), "复测成立，方向未记录")
+    if retest["status"] == "invalidated":
+        return {"LONG": "跌破参考低点", "SHORT": "突破参考高点"}.get(retest.get("side"), "极值失守")
+    if retest["status"] == "pending" and retest.get("missing_minutes"):
+        return "分钟行情待补，暂不能判定"
+    return RETEST_STATUS_LABELS.get(retest["status"], "复测状态未知")
 
 
 def enrich_pulse_analysis(
@@ -962,14 +967,14 @@ def build_bedtime_checkup(
     if oi_pct_7d is not None:
         dim_oi += 20.0 * _clamp01((oi_pct_7d - 55.0) / 40.0)
         if oi_pct_7d >= 80.0:
-            risk_factors.append(f"全网总 OI 处于近 7 天 {oi_pct_7d:.0f}% 极高分位（杠杆火药桶偏满）")
+            risk_factors.append(f"可比合约持仓量处于近 7 天第 {oi_pct_7d:.0f} 百分位")
     if oi_4h_pct is not None and oi_4h_pct > 0.2:
         buildup = 10.0 * _clamp01(oi_4h_pct / 2.2)
         if range_4h_pct is not None and range_4h_pct < 1.8:
             buildup = min(10.0, buildup * 1.25)
-            risk_factors.append(f"近 4h 窄幅横盘({range_4h_pct:.2f}%)下全网 OI 增仓 {oi_4h_pct:+.2f}%（蓄力待变盘）")
+            risk_factors.append(f"近 4h 窄幅横盘({range_4h_pct:.2f}%)下可比持仓增加 {oi_4h_pct:+.2f}%")
         elif oi_4h_pct >= 1.2:
-            risk_factors.append(f"近 4h 全网合约持仓快速堆高 {oi_4h_pct:+.2f}%")
+            risk_factors.append(f"近 4h 可比合约持仓增加 {oi_4h_pct:+.2f}%")
         dim_oi += buildup
     dim_oi = min(30.0, dim_oi)
 
@@ -981,20 +986,19 @@ def build_bedtime_checkup(
         div_strength = max(_clamp01((-spot_delta_4h) / 25_000_000.0), _clamp01((perp_ratio - spot_ratio) / 0.12))
         dim_flow = 25.0 * max(0.55, div_strength)
         risk_factors.append(
-            f"现货与合约明显背离：4h 现货净卖 {fmt_usd(spot_delta_4h)}，合约净买 {fmt_usd(perp_delta_4h)}（严防夜间砸盘）"
+            f"4h 现货{fmt_net_usd(spot_delta_4h)}，合约{fmt_net_usd(perp_delta_4h)}"
         )
     elif spot_delta_4h > 3_000_000 and perp_delta_4h < 0:
         div_strength = max(_clamp01(spot_delta_4h / 25_000_000.0), _clamp01((spot_ratio - perp_ratio) / 0.12))
         dim_flow = 20.0 * max(0.5, div_strength)
         risk_factors.append(
-            f"现货吸筹而合约做空：4h 现货净买 {fmt_usd(spot_delta_4h)}，合约净卖 {fmt_usd(perp_delta_4h)}（严防夜间轧空）"
+            f"4h 现货{fmt_net_usd(spot_delta_4h)}，合约{fmt_net_usd(perp_delta_4h)}"
         )
     else:
         pressure = max(_clamp01(abs(spot_ratio) / 0.10), _clamp01(abs(spot_delta_4h) / 35_000_000.0))
         dim_flow = 15.0 * pressure
         if abs(spot_delta_4h) >= 15_000_000:
-            side_txt = "净买入" if spot_delta_4h > 0 else "净卖出"
-            risk_factors.append(f"4h 现货单边{side_txt} {fmt_usd(spot_delta_4h)}")
+            risk_factors.append(f"4h 现货{fmt_net_usd(spot_delta_4h)}")
 
     cb_ref = cb_prem_4h if cb_prem_4h is not None else cb_prem_now
     if cb_ref is not None:
@@ -1002,11 +1006,11 @@ def build_bedtime_checkup(
             cb_pts = 10.0 * _clamp01((-cb_ref) / max(0.02, abs(cb_bear) * 1.6))
             dim_flow = min(25.0, dim_flow + max(4.0, cb_pts))
             risk_factors.append(
-                f"Coinbase 现货负溢价 ({cb_ref:+.3f}%)，美盘现货偏抛压，凌晨严防砸盘挂树"
+                f"Coinbase 对 Binance 现货溢价偏低（参考值 {cb_ref:+.3f}%）"
             )
         elif cb_ref >= cb_bull * 1.5 and perp_delta_4h < 0:
             dim_flow = min(25.0, dim_flow + 6.0)
-            risk_factors.append(f"Coinbase 正溢价 ({cb_ref:+.3f}%) 而合约做空，留意夜间轧空")
+            risk_factors.append(f"Coinbase 正溢价 ({cb_ref:+.3f}%) ，合约主动净卖")
 
     # 3) 散户 vs 大户多空比劈叉 (0~25)
     dim_ls = 0.0
@@ -1014,18 +1018,18 @@ def build_bedtime_checkup(
         if global_ls >= 1.7:
             dim_ls += 18.0 * _clamp01((global_ls - 1.65) / max(0.4, crowded_long - 1.4))
             if global_ls >= crowded_long:
-                risk_factors.append(f"散户账户多空比偏高 ({global_ls:.2f})，散户看多拥挤易成向下洗盘燃料")
+                risk_factors.append(f"Binance 全体账户多空比偏高（{global_ls:.2f}）")
         elif global_ls <= 0.95:
             dim_ls += 18.0 * _clamp01((0.95 - global_ls) / max(0.2, 0.95 - crowded_short))
             if global_ls <= crowded_short:
-                risk_factors.append(f"散户账户偏空 ({global_ls:.2f})，注意夜间向上插针爆空")
+                risk_factors.append(f"Binance 全体账户多空比偏低（{global_ls:.2f}）")
         if top_ls is not None:
             if global_ls >= 1.8 and top_ls <= global_ls * 0.72:
                 dim_ls += 7.0
-                risk_factors.append(f"大户多空比 ({top_ls:.2f}) 显著低于散户 ({global_ls:.2f})，大户未同步做多")
+                risk_factors.append(f"Binance 大户持仓多空比 {top_ls:.2f}，全体账户多空比 {global_ls:.2f}")
             elif global_ls <= 0.9 and top_ls >= global_ls * 1.35:
                 dim_ls += 7.0
-                risk_factors.append(f"大户多空比 ({top_ls:.2f}) 显著高于散户 ({global_ls:.2f})，大户逆散户看多")
+                risk_factors.append(f"Binance 大户持仓多空比 {top_ls:.2f}，全体账户多空比 {global_ls:.2f}")
     dim_ls = min(25.0, dim_ls)
 
     # 4) 三所资金费率与期现基差过热 (0~20)
@@ -1036,50 +1040,42 @@ def build_bedtime_checkup(
         dim_heat += 12.0 * _clamp01((max_fr - 0.012) / 0.035)
         if max_fr >= 0.025:
             risk_factors.append(
-                f"多所资金费率偏热 (BN {usdt_funding or 0:+.4f}% / BB {bybit_funding or 0:+.4f}% / OKX {okx_funding or 0:+.4f}%)"
+                "资金费率绝对值偏高：" + "、".join(f"{name} {rate:+.4f}%" for name, rate in (
+                    ("Binance U本位", usdt_funding), ("Binance 币本位", coinm_funding),
+                    ("Bybit", bybit_funding), ("OKX", okx_funding)) if rate is not None and abs(rate) >= 0.025)
             )
     max_basis = max(abs(usdt_basis or 0.0), abs(coinm_basis or 0.0))
     if max_basis > 0.04:
         dim_heat += 8.0 * _clamp01((max_basis - 0.04) / 0.08)
         if max_basis >= 0.07:
-            risk_factors.append(f"期现基差偏离 ({usdt_basis or 0:+.3f}%)")
+            risk_factors.append("标记价与指数价偏离：" + "、".join(f"{name} {basis:+.3f}%" for name, basis in (
+                ("U本位", usdt_basis), ("币本位", coinm_basis)) if basis is not None and abs(basis) >= 0.07))
     dim_heat = min(20.0, dim_heat)
 
     fragility = round(min(100.0, max(0.0, dim_oi + dim_flow + dim_ls + dim_heat)), 1)
 
     if fragility >= 65.0:
         risk_level = "high"
-        badge = "🔴 高危「挂树」夜"
-        advice = (
-            "今晚属于高脆弱变盘格局，美股下半场与凌晨流动性稀薄时段极易出现大级别插针或单边甩脱。\n"
-            "👉 行动建议：强烈建议平掉手头敞口「空仓睡觉」（比开对冲锁仓更省心安全）！"
-        )
+        badge = "🔴 高危"
     elif fragility >= 38.0:
         risk_level = "medium"
-        badge = "🟡 中危分歧夜"
-        advice = (
-            "盘面存在一定杠杆堆积或结构分歧。\n"
-            "👉 行动建议：优先减仓轻仓；若不愿空仓留有头寸，睡前务必挂好硬止损或用对冲锁住净敞口。"
-        )
+        badge = "🟡 中等风险"
     else:
         risk_level = "low"
-        badge = "🟢 低危平稳夜"
-        advice = (
-            "当前杠杆水位、资金费率与现货流向相对温和，暂无极端单边拥挤信号。\n"
-            "👉 行动建议：可按计划休息，留仓仍需带好夜间防插针止损。"
-        )
+        badge = "🟢 较低风险"
 
+    advice = "如已有隔夜净敞口，可结合上述风险复核原有仓位安排。"
     missing = []
     if min(agg_4h["spot_coverage"], agg_4h["perp_coverage"]) < 0.8:
         missing.append("4h 行情覆盖不足")
     if oi_4h_pct is None:
-        missing.append("ΔOI 不可比")
+        missing.append("合约持仓缺少可比样本")
     if global_ls is None or not fr_vals or (usdt_basis is None and coinm_basis is None):
         missing.append("多空比、费率或基差缺少有效样本")
     if missing:
-        risk_factors.extend(missing)
+        risk_factors = missing
         risk_level, badge = "insufficient", "⚪ 数据不足 · 风险待定"
-        advice = "当前分数仅反映已有样本。"
+        advice = "样本不足，暂缓风险定级。"
     if not risk_factors:
         risk_factors.append("各维度指标暂时均衡，未见明显极端拥挤或背离")
 
@@ -1157,6 +1153,7 @@ def build_morning_report(
             for venue, feeds in liquidation_feeds(cfg).items()
         }
     retest_counts: dict[str, int] = {}
+    highlight = max(ev_rows, key=lambda row: row["total_usd"] or 0, default=None)
     for row in ev_rows:
         if not row["analysis_json"]:
             continue
@@ -1201,7 +1198,7 @@ def build_morning_report(
     cb_prem_avg = agg.get("cb_prem_avg")
 
     with state._lock:
-        price_now = state.current_price() or agg.get("price_close")
+        reference_price = state.current_price()
         quotes = state.quotes_at(now)
         basis_now, funding_now = quotes.get("usdt_basis_pct"), quotes.get("usdt_funding_pct")
         cb_prem_now = quotes.get("coinbase_premium_pct")
@@ -1216,60 +1213,51 @@ def build_morning_report(
     )
 
     if min(agg["spot_coverage"], agg["perp_coverage"]) < 0.8 or agg["price_change_pct"] is None:
-        regime, regime_badge = "insufficient", "⚪ 夜间行情样本不足"
-        hedge_hint = "当前报告仅汇总已收到的数据，走势待定。"
+        regime, regime_badge = "insufficient", "⚪ 行情样本不足"
+        hedge_hint = "窗口分钟行情不足，走势待定。"
     elif (
         (total_liq_usd >= min_night_liq and oi_chg_pct is not None and oi_chg_pct <= -0.35)
         or (total_liq_usd >= 2.0 * min_night_liq and (oi_chg_pct is None or oi_chg_pct <= 0.05) and not same_dir_spot)
     ):
         regime = "perp_flush"
-        regime_badge = "🧹 夜间合约洗盘 / 杠杆出清"
-        hedge_hint = (
-            "夜间波动主要由合约连环强平驱动、杠杆明显出清，现货并未持续单边砸盘/追买。\n"
-            "👉 拆对冲参考：若昨晚开了对冲锁仓，不宜在情绪极点全平，可关注下方多单强平密集区支撑或上方空单强平密集区阻力，在反抽/回踩确认企稳后优先平掉保护边。"
-        )
+        if oi_chg_pct is None:
+            regime_badge = "强平活跃，持仓变化待定"
+        elif oi_chg_pct < 0:
+            regime_badge = "强平活跃，持仓回落"
+        else:
+            regime_badge = "强平活跃，持仓未回落"
+        hedge_hint = "强平金额达到观察门槛。"
     elif (abs(price_chg) >= 0.8 and same_dir_spot and (oi_chg_pct is None or oi_chg_pct >= -0.2)) or (
         abs(price_chg) >= 1.5 and same_dir_spot
     ):
         regime = "spot_trend"
         dir_txt = "上涨" if price_chg > 0 else "下跌"
-        regime_badge = f"📈 现货驱动真{dir_txt}趋势" if price_chg > 0 else f"📉 现货驱动真{dir_txt}趋势"
-        hedge_hint = (
-            f"夜间现货主动流与价格方向一致且持仓未大幅流出，属于真实趋势{dir_txt}！\n"
-            "👉 拆对冲参考：若昨晚锁了对冲，千万不要因为“跌多/涨多了”急着平掉顺势保护边去死扛逆势单，优先在反弹/回踩乏力处先砍逆势亏损端。"
-        )
+        regime_badge = f"价格{dir_txt}，现货指标同向"
+        hedge_hint = "现货主动净额或现货溢价与价格方向一致。"
     elif (amp < 1.5 and total_liq_usd < min_night_liq and oi_chg_pct is not None
           and ((feed_coverage and min(feed_coverage.values()) < 0.8)
                or not cfg.get("storage", {}).get("store_all_liquidations", True))):
-        regime, regime_badge = "insufficient", "⚪ 夜间强平流覆盖不足"
+        regime, regime_badge = "insufficient", "⚪ 强平流覆盖不足"
         hedge_hint = "价格区间偏窄，强平样本覆盖不足，强平活跃度待定。"
     elif amp < 1.5 and total_liq_usd < min_night_liq and oi_chg_pct is not None:
         regime = "quiet_chop"
-        regime_badge = "😴 夜间缩量窄幅横盘"
-        oi_note = ""
-        if oi_chg_pct is not None and oi_chg_pct >= 0.5:
-            oi_note = f"（但 OI 静默增仓 {oi_chg_pct:+.2f}%，留意 08:00 费率结算与早盘变盘！）"
-        hedge_hint = (
-            f"夜间振幅仅 {amp:.2f}%、强平清淡{oi_note}。\n"
-            "👉 拆对冲参考：目前无明显单边趋势压力，可根据早盘 08:00 后现货主动方向与日内关键位从容拆仓。"
-        )
+        regime_badge = "窄幅波动，已记录强平较少"
+        hedge_hint = f"窗口振幅 {amp:.2f}%。"
     elif oi_chg_pct is None:
-        regime, regime_badge = "insufficient", "⚪ 夜间 ΔOI 不可比"
+        regime, regime_badge = "insufficient", "⚪ 合约持仓变化不可比"
         hedge_hint = "杠杆变化待定，以下价格和强平数据供复盘。"
     else:
         regime = "mixed_volatility"
-        regime_badge = "⚡ 夜间双向剧烈博弈"
-        hedge_hint = (
-            "夜间多空拉锯明显或出现天地针切换，结构暂不完全一边倒。\n"
-            "👉 拆对冲参考：紧盯夜间多/空强平密集带作为日内边界，突破或跌破密集区后再顺边解除对冲。"
-        )
+        regime_badge = "方向证据混合"
+        hedge_hint = "当前窗口缺少一致的方向信号。"
 
     return {
         "start_ts": start_ts,
         "end_ts": now,
         "hours": lookback_h,
         "price_open": agg.get("price_open"),
-        "price_close": price_now,
+        "price_close": agg.get("price_close"),
+        "reference_price": reference_price,
         "price_high": agg.get("price_high"),
         "price_low": agg.get("price_low"),
         "price_change_pct": agg.get("price_change_pct"),
@@ -1303,6 +1291,7 @@ def build_morning_report(
         "n_events": len(ev_rows),
         "feed_coverage": feed_coverage,
         "retest_counts": retest_counts,
+        "highlight_event": dict(highlight) if highlight is not None else None,
         "long_cluster": long_cluster,
         "short_cluster": short_cluster,
         "regime": regime,
@@ -2085,7 +2074,9 @@ class BtcPulseDetector:
         log.info("BTC PULSE RETEST id=%s status=%s", event_id, result["status"])
         if result["status"] in ("held", "invalidated") and now - result["result_ts"] <= 90:
             muted = night or is_in_time_window(now, self.sleep_window, self.tz_offset)
-            self._notify(self.tg_close, muted, lambda: msg_event_retest(event_id, result))
+            trigger_ts = (analysis.get("event_times") or {}).get("trigger_ts")
+            self._notify(self.tg_close, muted,
+                         lambda: msg_event_retest(event_id, result, triggered_at=trigger_ts))
 
     async def recover_retest_loop(self) -> None:
         retries = {}

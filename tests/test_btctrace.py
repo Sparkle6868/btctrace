@@ -467,7 +467,8 @@ class TestEventEvidenceAndRetest(unittest.TestCase):
                 self.assertEqual(ev.analysis["retest"]["status"], "pending")
                 start = int(ev.analysis["retest"]["start_ts"])
                 original_deadline = start + 10 * 60
-                self.assertIn("观察中 · 截至 " + tg._fmt_local_hm(original_deadline), messages[-1])
+                self.assertIn("计划观察至 " + tg._bj_time(original_deadline), tg._plain(messages[-1]))
+                self.assertNotIn("前兆", messages[-1])
                 reply = tg.handle_telegram_command(det, "/set retest 15", "123", now=t + 90)
                 self.assertIn("15m", reply)
                 self.assertEqual(ev.analysis["retest"]["deadline_ts"], original_deadline)
@@ -488,6 +489,9 @@ class TestEventEvidenceAndRetest(unittest.TestCase):
                 self.assertEqual(saved["retest"]["deadline_ts"], original_deadline)
                 self.assertEqual(len(saved["retest"]["bars"]), 2)
                 self.assertEqual(sum("回踩守住" in message for message in messages), 1)
+                self.assertIn(tg._bj_time(t + 3), tg._plain(messages[-1]))
+                self.assertIn(tg._bj_time(saved["retest"]["result_ts"]), tg._plain(messages[-1]))
+                self.assertIn("Binance BTCUSDT 本事件多单强平带", messages[-1])
                 self.assertEqual(db.pending_retests(), [])
                 db.upsert_metrics_bulk({
                     "minute_ts": start + i * 60, "usdt_low": 59_940, "usdt_high": 60_100,
@@ -792,6 +796,28 @@ class TestBedtimeAndMorningReports(unittest.TestCase):
         partial = az.build_bedtime_checkup(st, self.db, self.cfg, now_ts=now)
         self.assertGreaterEqual(partial["fragility_score"], 65)
         self.assertEqual(partial["risk_level"], "insufficient")
+
+    def test_report_price_and_band_use_their_respective_references(self) -> None:
+        now = _ts_utc8(2026, 12, 2, 7)
+        self.db.upsert_metrics_bulk([
+            {"minute_ts": int(now - 120), "usdt_close": 60626},
+            {"minute_ts": int(now - 60), "usdt_close": 59844},
+        ])
+        self.db.insert_liquidations([
+            (now - 90, "BTCUSDT", "USDT", "LONG", 59850, 1, 59850),
+            (now - 80, "BTCUSDT", "USDT", "LONG", 59992, 1, 59992),
+        ])
+        state = col.MarketState()
+        with mock.patch.object(state, "current_price", return_value=59879):
+            report = az.build_morning_report(state, self.db, self.cfg, now_ts=now)
+        self.assertEqual(report["price_close"], 59844)
+        self.assertAlmostEqual(report["price_change_pct"], (59844 / 60626 - 1) * 100)
+        for reference, expected in ((59879, "在带内"), (59850, "在带内"), (59992, "在带内"),
+                                    (60000, "在带上方"), (59800, "在带下方")):
+            with self.subTest(reference=reference):
+                card = tg._plain(tg.msg_morning_report({**report, "reference_price": reference}))
+                self.assertIn("$60,626 → $59,844", card)
+                self.assertIn("现价" + expected, card)
 
     def test_morning_report_regimes(self) -> None:
         now = _ts_utc8(2026, 11, 25, 7, 0)
@@ -1182,12 +1208,14 @@ class TestTelegramCommandsAndHygiene(unittest.TestCase):
         self.assertIsNone(tg.handle_telegram_command(self.det, "/status@OtherBot", "-1001", bot_username="MyBot"))
 
         chk = tg.handle_telegram_command(self.det, "/check", "123", now=now)
-        self.assertIn("挂树风险", chk)
-        self.assertIn("风险分", tg._plain(chk))
+        self.assertIn("即时风险体检", chk)
+        self.assertIn("风险待定", chk)
+        self.assertNotIn("/100", chk)
 
         ngt = tg.handle_telegram_command(self.det, "/night 8", "123", now=now)
         self.assertIn("8h", ngt)
-        self.assertIn("拆对冲", tg._plain(ngt))
+        self.assertIn("区间复盘", ngt)
+        self.assertNotIn("拆对冲指南", ngt)
 
         ev_msg = tg.handle_telegram_command(self.det, "/events", "123", now=now)
         self.assertIn("暂未记录", ev_msg)
@@ -1612,18 +1640,17 @@ class TestMultiExchangeAndSafetyNet(unittest.TestCase):
                 self.assertGreaterEqual(res["score"], 65.0)
 
                 status_txt = tg.msg_status(det, st, now=now)
-                self.assertIn("三所总 OI", status_txt)
-                self.assertIn("CB溢价", status_txt)
-                self.assertIn("安全护盾", status_txt)
+                self.assertIn("有效合约持仓量", status_txt)
+                self.assertIn("Coinbase 对 Binance 现货溢价", status_txt)
+                self.assertIn("REST 退避状态", status_txt)
                 open_txt = tg.msg_event_open(det.event, det.window_s)
-                self.assertIn("分所爆仓", open_txt)
+                self.assertIn("完整金额路径", open_txt)
                 self.assertIn("观测到 3 所", open_txt)
-                self.assertIn("交易所事件时间顺序", open_txt)
-                self.assertIn("VPS 接收时间顺序", open_txt)
-                self.assertIn("净买", open_txt)
-                self.assertIn("净卖", open_txt)
-                self.assertIn("参考磁力带", open_txt)
-                self.assertIn("前兆", open_txt)
+                self.assertNotIn("VPS 接收时间顺序", open_txt)
+                self.assertIn("本事件强平密集带", open_txt)
+                self.assertIn("衰竭评分", open_txt)
+                self.assertIn("完整金额路径", status_txt)
+                self.assertIn("密度路径 ≥ $750.0K", tg._plain(status_txt))
                 self.assertIn("precursor", res)
                 self.assertIn("magnets", res)
             finally:
