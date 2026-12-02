@@ -1,7 +1,9 @@
 """btctrace - Telegram 通知、指令长轮询与卡片格式化。"""
 from __future__ import annotations
 
+from concurrent.futures import Future
 import hashlib
+import http.client
 import json
 import logging
 import os
@@ -251,11 +253,14 @@ class TelegramNotifier:
         self.thread = threading.Thread(target=self._worker, name="tg-notifier", daemon=True)
         self.thread.start()
 
-    def send(self, text: str) -> None:
+    def send(self, text: str) -> Future:
+        receipt = Future()
         try:
-            self.q.put_nowait(text)
+            self.q.put_nowait((text, receipt))
         except queue.Full:
             log.warning("telegram queue full, message dropped")
+            receipt.set_result("failed")
+        return receipt
 
     def close(self, timeout: float = 8.0) -> None:
         try:
@@ -269,12 +274,17 @@ class TelegramNotifier:
             item = self.q.get()
             if item is None:
                 return
+            text, receipt = item
+            if not receipt.set_running_or_notify_cancel():
+                continue
             try:
-                self.deliver(item)
+                outcome = self.delivery_result(text)
             except Exception:
                 log.exception("telegram worker error")
+                outcome = "unknown"
+            receipt.set_result(outcome)
 
-    def _post(self, text: str, parse_mode: str | None) -> None:
+    def _post(self, text: str, parse_mode: str | None) -> bool:
         payload = {"chat_id": self.chat_id, "text": text, "disable_web_page_preview": True}
         if parse_mode:
             payload["parse_mode"] = parse_mode
@@ -284,20 +294,26 @@ class TelegramNotifier:
             headers={"Content-Type": "application/json"},
         )
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            resp.read()
+            reply = json.loads(resp.read())
+            return isinstance(reply, dict) and reply.get("ok") is True and isinstance(
+                (reply.get("result") or {}).get("message_id"), int)
 
     def deliver(self, text: str) -> bool:
+        return self.delivery_result(text) == "sent"
+
+    def delivery_result(self, text: str) -> str:
         parse_mode: str | None = "MarkdownV2"
-        net_attempts = 0
         rl_attempts = 0
         retried = False
 
         while True:
             try:
-                self._post(text, parse_mode)
+                if not self._post(text, parse_mode):
+                    log.warning("telegram returned no confirmation; delivery unknown")
+                    return "unknown"
                 if retried:
                     log.info("telegram message delivered after retry")
-                return True
+                return "sent"
             except urllib.error.HTTPError as e:
                 try:
                     body = json.loads(e.read().decode("utf-8", "replace"))
@@ -310,7 +326,7 @@ class TelegramNotifier:
                     rl_attempts += 1
                     if rl_attempts > 3:
                         log.warning("telegram rate limited (429), giving up after %d retries", rl_attempts - 1)
-                        return False
+                        return "failed"
                     try:
                         wait = float((body.get("parameters") or {}).get("retry_after", 3))
                     except (TypeError, ValueError):
@@ -326,19 +342,11 @@ class TelegramNotifier:
                     retried = True
                     continue
                 log.warning("telegram HTTP %s: %s", e.code, desc or e.reason)
-                return False
-            except (urllib.error.URLError, TimeoutError, OSError) as e:
-                net_attempts += 1
-                reason = getattr(e, "reason", e)
-                log.warning(
-                    "telegram network error (%s: %s), attempt %d/4",
-                    type(e).__name__, reason, net_attempts,
-                )
-                if net_attempts >= 4:
-                    log.warning("telegram delivery failed after %d network retries", net_attempts)
-                    return False
-                time.sleep(2 ** (net_attempts - 1))
-                retried = True
+                return "unknown" if e.code >= 500 else "failed"
+            except (OSError, http.client.HTTPException, ValueError, AttributeError, TypeError) as exc:
+                # The remote service may have accepted the POST before the response was lost.
+                log.warning("telegram delivery unknown (%s)", type(exc).__name__)
+                return "unknown"
 
 
 def make_notifier(cfg: dict, force: bool = False) -> TelegramNotifier | None:
@@ -989,28 +997,23 @@ def msg_status(det: BtcPulseDetector, state: MarketState, now: float | None = No
 
     with state._lock:
         p_now = state.current_price()
-        oi_tot = state.oi_global_btc if state.oi_global_btc is not None else state.oi_total_btc
-        oi_bn = state.oi_binance_btc
-        oi_bb = state.oi_bybit_btc
-        oi_ox = state.oi_okx_btc
+        view = state.oi_view(now_ts)
+        oi_tot, oi_bn, oi_bb, oi_ox = view["total"], view["binance"], view["bybit"], view["okx"]
         oi_pct = state.oi_7d_percentile(oi_tot, now_ts=now_ts)
-        fr = state.usdt_funding_pct
-        bb_fr = state.bybit_funding_pct
-        ox_fr = state.okx_funding_pct
-        gl = state.global_ls_usdt
-        tl = state.top_ls_usdt
-    quotes = state.quotes_at(now_ts)
+        quotes = state.quotes_at(now_ts)
+        fr, bb_fr, ox_fr = (quotes.get(k) for k in ("usdt_funding_pct", "bybit_funding_pct", "okx_funding_pct"))
+        gl, tl = quotes.get("global_ls_usdt"), quotes.get("top_ls_usdt")
     basis = quotes.get("usdt_basis_pct")
     perp_spot = quotes.get("perp_spot_basis_pct")
     cb_prem = quotes.get("coinbase_premium_pct")
-    if not quotes and not state.feed_health.snapshot():
-        cb_prem = state.coinbase_premium_pct
 
     if det.mult <= 0:
         base_str = "已关闭 (mult=0)"
     else:
-        avg_min = det.baseline.avg_per_minute(now_ts, det.window_s, det.min_base_min)
-        if avg_min is None:
+        healthy, avg_min = det.baseline_evidence(now_ts)
+        if not healthy:
+            base_str = "覆盖不足，仅完整金额阈值有效"
+        elif avg_min is None:
             base_str = f"暖机中 (需 {det.min_base_min}m 有效基线)"
         else:
             trig = det.mult * avg_min * (det.window_s / 60.0)
@@ -1027,7 +1030,7 @@ def msg_status(det: BtcPulseDetector, state: MarketState, now: float | None = No
     oi_split = f" [{', '.join(oi_parts)}]" if oi_parts else ""
     oi_str = (
         f"{oi_tot:,.0f} BTC" + (f" (7d {oi_pct:.0f}%分位)" if oi_pct is not None else "") + oi_split
-        if oi_tot
+        if oi_tot is not None
         else "—"
     )
 
@@ -1049,6 +1052,10 @@ def msg_status(det: BtcPulseDetector, state: MarketState, now: float | None = No
         latest = f"最近强平 {_fmt_duration(max(0.0, now_ts - last_liq))}前" if last_liq else "本次运行未收到"
         coverage_text.append(f"{venue} {connected}/{len(names)} · {latest}")
     sample_age = []
+    deliveries = det.db.get_settings(prefix="scheduler.delivery.")
+    report_status = " · ".join(f"{key.rsplit('.', 1)[-1]} {value}" for key, value in deliveries.items())
+    rejected = {f"{venue}/{reason}": count for (venue, reason), count in det.rejected_liqs.items()}
+    rejected.update({f"okx/{key}": count for key, count in state.okx_parse_issues.items()})
     for key, title in (("binance_oi", "BN OI"), ("bybit_oi", "BB OI"), ("okx_oi", "OKX OI"),
                        ("coinbase_quote", "CB报价")):
         at = (feeds.get(key) or {}).get("received_at")
@@ -1075,7 +1082,7 @@ def msg_status(det: BtcPulseDetector, state: MarketState, now: float | None = No
         "",
         f"₿ *{md('BTC 全网微观快照')}*",
         f"• {md('当前价格')}: *{md(_fmt_price(p_now))}* \\({md('CB溢价（CoinGlass 口径） ' + cb_str)}\\)",
-        f"• {md('三所总 OI')}: {md(oi_str)}",
+        f"• {md('三所总 OI')}: {md(oi_str)} · {md(str(len(view['legs'])) + ' 条有效合约')}",
         f"• {md('资金费率')}: {md(fr_str)}",
         f"• {md('标记−指数')}: {md(f'{basis:+.3f}%' if basis is not None else '—')}",
         f"• {md('永续−现货')}: {md(f'{perp_spot:+.3f}%' if perp_spot is not None else '—')}",
@@ -1090,6 +1097,9 @@ def msg_status(det: BtcPulseDetector, state: MarketState, now: float | None = No
         "",
         f"📡 *{md('运行与护盾概览')}*",
         f"• {md('运行时长')}: `{_md_code(uptime)}` · {md('强平消息')}: `{det.msg_count}`",
+        f"• {md('最近检测')}: {md(_fmt_local_hm(det.last_tick, det.tz_offset) if det.last_tick else '等待首轮')}",
+        f"• {md('报告投递')}: {md(report_status or '暂无记录')}",
+        f"• {md('采集诊断')}: {md(' · '.join(f'{k} {v}' for k, v in rejected.items()) or '0')}",
         f"• {md('资源占用')}: {md(format_process_stats())}",
         f"• {md('安全护盾')}: {md(safety_str)}",
         f"• {md('强平流连接')}: {md(' ｜ '.join(coverage_text))}",

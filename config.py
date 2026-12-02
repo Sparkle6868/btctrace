@@ -195,7 +195,7 @@ def load_config(path: str) -> dict:
 # BTC 合约识别与时间窗口工具
 # --------------------------------------------------------------------------
 def is_btc_symbol(sym: str) -> bool:
-    return sym.upper().startswith("BTC")
+    return re.fullmatch(r"BTC(?:USDT|USDC|USD)(?:_(?:PERP|[0-9]{6}))?", sym.upper()) is not None
 
 
 def is_coin_m(sym: str) -> bool:

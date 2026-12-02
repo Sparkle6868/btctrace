@@ -35,6 +35,7 @@ class FeedHealth:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._active: dict[str, float] = {}
+        self._recent = deque()
         self._closed: list[tuple[str, float, float]] = []
         self._observations: dict[str, dict] = {}
 
@@ -48,7 +49,11 @@ class FeedHealth:
         with self._lock:
             start = self._active.pop(name, None)
             if start is not None:
-                self._closed.append((name, start, max(at, start)))
+                interval = (name, start, max(at, start))
+                self._closed.append(interval)
+                self._recent.append(interval)
+                while self._recent and self._recent[0][2] < at - 2 * 86400:
+                    self._recent.popleft()
 
     def seen(self, name: str, received: float, event_ts: float | None = None, *, liquidation: bool = False) -> None:
         with self._lock:
@@ -65,6 +70,32 @@ class FeedHealth:
                 name: {**self._observations.get(name, {}), "connected_since": self._active.get(name)}
                 for name in self._observations.keys() | self._active.keys()
             }
+
+    def window_healthy(self, sources, start: float, end: float) -> bool:
+        with self._lock:
+            if end <= start or any(source not in self._active for source in sources):
+                return False
+            for source in sources:
+                since = self._active[source]
+                covered = max(0.0, end - max(start, since))
+                if covered < 0.8 * (end - start):
+                    covered += sum(max(0.0, min(stop, end) - max(begin, start))
+                                   for feed, begin, stop in self._recent if feed == source)
+                if covered < 0.8 * (end - start):
+                    return False
+            return True
+
+    def complete_minutes(self, sources, first: int, stop: int, now: float) -> set[int]:
+        with self._lock:
+            intervals = [*self._recent, *((s, at, now) for s, at in self._active.items())]
+        complete = set(range(first, stop))
+        for source in sources:
+            minutes = set()
+            for feed, start, end in intervals:
+                if feed == source:
+                    minutes.update(range(max(first, math.ceil(start / 60)), min(stop, math.floor(end / 60))))
+            complete.intersection_update(minutes)
+        return complete
 
     def checkpoint(self, db, now: float) -> None:
         with self._lock:

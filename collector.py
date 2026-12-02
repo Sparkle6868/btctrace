@@ -11,7 +11,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -36,7 +36,9 @@ def _liquidation_timestamp(raw: object) -> float:
 def liquidation_time_issue(ts: float, arrival: float, max_age: float) -> str | None:
     if not math.isfinite(ts) or ts <= 0:
         return "missing_event_time"
-    if ts - arrival > LIQUIDATION_CLOCK_SKEW_SECONDS:
+    if not math.isfinite(arrival) or arrival <= 0:
+        return "invalid_arrival"
+    if ts > arrival:
         return "future_event_time"
     if arrival - ts > max_age:
         return "stale_event_time"
@@ -91,6 +93,13 @@ class Bar1m:
     received_at: float | None = None
 
 
+def _valid_bar(bar: Bar1m) -> bool:
+    values = (bar.open, bar.high, bar.low, bar.close, bar.vol_usd, bar.taker_buy_usd, bar.delta_usd)
+    return (bar.minute_idx > 0 and all(math.isfinite(x) for x in values)
+            and 0 < bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high
+            and 0 <= bar.taker_buy_usd <= bar.vol_usd)
+
+
 def parse_btc_force_order(msg: dict) -> Liq | None:
     """解析 Binance forceOrder 推送，仅保留 BTC 合约，正确换算币本位($100/张)与 U 本位。"""
     if not isinstance(msg, dict) or msg.get("e") != "forceOrder":
@@ -102,9 +111,13 @@ def parse_btc_force_order(msg: dict) -> Liq | None:
     if not is_btc_symbol(sym):
         return None
 
-    price = float(o.get("ap") or 0) or float(o.get("p") or 0)
-    raw_qty = float(o.get("z") or 0) or float(o.get("q") or 0)
-    if price <= 0 or raw_qty <= 0:
+    price = _finite_number(o.get("ap") or 0)
+    raw_qty = _finite_number(o.get("z") or 0)
+    if price == 0:
+        price = _finite_number(o.get("p"))
+    if raw_qty == 0:
+        raw_qty = _finite_number(o.get("q"))
+    if not price or price <= 0 or not raw_qty or raw_qty <= 0 or o.get("S") not in ("BUY", "SELL"):
         return None
 
     if is_coin_m(sym):
@@ -114,7 +127,7 @@ def parse_btc_force_order(msg: dict) -> Liq | None:
         qty_btc = raw_qty
         notional_usd = price * raw_qty
 
-    if notional_usd <= 0:
+    if not math.isfinite(notional_usd) or not math.isfinite(qty_btc) or min(qty_btc, notional_usd) <= 0:
         return None
 
     now = time.time()
@@ -147,11 +160,11 @@ def parse_bybit_liquidations(msg: dict) -> list[Liq]:
         if not isinstance(d, dict):
             continue
         sym = str(d.get("s") or "").upper()
-        if not is_btc_symbol(sym):
+        if not is_btc_symbol(sym) or topic != f"allLiquidation.{sym}":
             continue
-        price = float(d.get("p") or 0)
-        size = float(d.get("v") or 0)
-        if price <= 0 or size <= 0:
+        price = _finite_number(d.get("p"))
+        size = _finite_number(d.get("v"))
+        if not price or price <= 0 or not size or size <= 0:
             continue
         raw_s = str(d.get("S") or "")
         if raw_s == "Buy":
@@ -170,14 +183,14 @@ def parse_bybit_liquidations(msg: dict) -> list[Liq]:
             qty_btc = size
             notional_usd = size * price
 
-        if notional_usd <= 0:
+        if not math.isfinite(qty_btc) or not math.isfinite(notional_usd) or min(qty_btc, notional_usd) <= 0:
             continue
         ts = _liquidation_timestamp(d.get("T"))
         out.append(Liq(ts, now, sym, market, side, price, qty_btc, notional_usd, "bybit"))
     return out
 
 
-def parse_okx_liquidations(msg: dict) -> list[Liq]:
+def parse_okx_liquidations(msg: dict, issues: Counter | None = None, samples: dict | None = None) -> list[Liq]:
     """解析 OKX V5 liquidation-orders 推送。
     面值：BTC-USD-SWAP 为 $100/张；BTC-USDT-SWAP 与 BTC-USDC-SWAP 为 0.01 BTC/张。
     """
@@ -192,6 +205,14 @@ def parse_okx_liquidations(msg: dict) -> list[Liq]:
 
     now = time.time()
     out: list[Liq] = []
+    def reject(reason, symbol, detail):
+        if issues is not None:
+            issues[reason] += 1
+        if samples is not None and reason not in samples:
+            evidence = {k: str(detail.get(k, ""))[:48] for k in ("ts", "sz", "bkPx", "side", "posSide")}
+            samples[reason] = {"instId": symbol, **evidence}
+            log.warning("OKX rejected detail %s: %r", reason, samples[reason])
+
     for item in data:
         if not isinstance(item, dict):
             continue
@@ -204,12 +225,19 @@ def parse_okx_liquidations(msg: dict) -> list[Liq]:
         for det in details:
             if not isinstance(det, dict):
                 continue
-            price = float(det.get("bkPx") or 0)
-            sz = float(det.get("sz") or 0)
-            if price <= 0 or sz <= 0:
+            price = _finite_number(det.get("bkPx"))
+            sz = _finite_number(det.get("sz"))
+            if not price or price <= 0 or not sz or sz <= 0:
+                reject("invalid_price_or_size", inst_id, det)
                 continue
             pos_side = str(det.get("posSide") or "").lower()
             order_side = str(det.get("side") or "").lower()
+            if (pos_side, order_side) in (("long", "buy"), ("short", "sell")):
+                reject("conflicting_side", inst_id, det)
+                continue
+            if pos_side not in ("", "long", "short", "net") or order_side not in ("", "buy", "sell"):
+                reject("invalid_side", inst_id, det)
+                continue
             if pos_side == "long":
                 side = "LONG"
             elif pos_side == "short":
@@ -219,6 +247,7 @@ def parse_okx_liquidations(msg: dict) -> list[Liq]:
             elif order_side == "buy":
                 side = "SHORT"
             else:
+                reject("invalid_side", inst_id, det)
                 continue
 
             if inst_id == "BTC-USD-SWAP":
@@ -230,7 +259,8 @@ def parse_okx_liquidations(msg: dict) -> list[Liq]:
                 qty_btc = sz * 0.01
                 notional_usd = qty_btc * price
 
-            if notional_usd <= 0:
+            if not math.isfinite(qty_btc) or not math.isfinite(notional_usd) or min(qty_btc, notional_usd) <= 0:
+                reject("invalid_conversion", inst_id, det)
                 continue
             ts = _liquidation_timestamp(det.get("ts"))
             out.append(Liq(ts, now, inst_id, market, side, price, qty_btc, notional_usd, "okx"))
@@ -264,8 +294,11 @@ def parse_kline_ws(msg: dict, forced_venue: str | None = None) -> tuple[str, Bar
         taker_buy_usd = float(k["Q"])
 
     delta_usd = 2.0 * taker_buy_usd - vol_usd
-    return venue, Bar1m(minute_idx, o, h, l, c, vol_usd, taker_buy_usd, delta_usd,
-                        bool(k.get("x", False)), time.time())
+    received = time.time()
+    bar = Bar1m(minute_idx, o, h, l, c, vol_usd, taker_buy_usd, delta_usd, k.get("x") is True, received)
+    if not _valid_bar(bar) or minute_idx * 60 > received:
+        return None
+    return venue, bar
 
 
 def parse_kline_rest(row: list, venue: str) -> Bar1m:
@@ -430,15 +463,30 @@ OI_MARKETS = (
     ("okx", "BTC-USDT-SWAP"), ("okx", "BTC-USD-SWAP"),
 )
 MARKET_FRESHNESS_SECONDS = 180.0
+LS_FIELDS = ("top_ls_usdt", "global_ls_usdt", "top_ls_coinm", "global_ls_coinm")
+QUOTE_FIELDS = ("usdt_basis_pct", "coinm_basis_pct", "usdt_funding_pct", "coinm_funding_pct",
+                "bybit_funding_pct", "bybit_coinm_funding_pct", "okx_funding_pct")
 CB_PREMIUM_BASIS = "coinbase_btc_usd_binance_btc_usdt"
 
 
 def _finite_number(value) -> float | None:
     try:
         value = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return value if math.isfinite(value) else None
+
+
+def _rows(payload, *path) -> list:
+    for key in path:
+        if not isinstance(payload, dict):
+            return []
+        payload = payload.get(key)
+    return payload if isinstance(payload, list) else []
+
+
+def _instrument(rows, key, symbol) -> dict:
+    return next((r for r in rows if isinstance(r, dict) and r.get(key) == symbol), {})
 
 
 def _book_mid(book: dict, bid_key: str, ask_key: str) -> float | None:
@@ -469,6 +517,9 @@ class MarketState:
         self._lock = threading.RLock()
         self.klines = KlineStore(max_minutes=max_kline_minutes)
         self.feed_health = FeedHealth()
+        self.okx_parse_issues = Counter()
+        self.okx_issue_samples = {}
+        self.okx_recent_details = deque(maxlen=128)
         self.trade_tapes = {"SPOT": TradeTape(), "USDT": TradeTape()}
 
         self.usdt_mark: float | None = None
@@ -518,13 +569,19 @@ class MarketState:
         self.oi_hourly_7d: dict[int, tuple[float | None, float | None, float | None]] = {}
         self._oi_contract_history: deque[tuple[float, dict[tuple[str, str], ContractOI]]] = deque(maxlen=1600)
         self._oi_contract_hourly: dict[float, dict[tuple[str, str], ContractOI]] = {}
+        self._field_samples = {k: deque(maxlen=1600) for k in (*QUOTE_FIELDS, *LS_FIELDS)}
+        self._hourly_live_legs = {}
         self._quote_history: deque[tuple[float, dict]] = deque(maxlen=1600)
 
     def record_cb_premium(self, ts: float, cb_price: float, bn_spot_price: float | None) -> float | None:
+        if not math.isfinite(cb_price) or cb_price <= 0 or (bn_spot_price is not None and not math.isfinite(bn_spot_price)):
+            return None
         with self._lock:
             self.coinbase_price = cb_price
             if bn_spot_price and bn_spot_price > 0 and cb_price > 0:
                 prem = (cb_price / bn_spot_price - 1.0) * 100.0
+                if not math.isfinite(prem):
+                    return None
                 self.coinbase_premium_pct = prem
                 if self.cb_premium_history and ts == self.cb_premium_history[-1][0]:
                     self.cb_premium_history[-1] = (ts, prem)
@@ -545,6 +602,30 @@ class MarketState:
             vals = [p for t, p in self.cb_premium_history if cutoff <= t <= now]
             return sum(vals) / len(vals) if vals else None
 
+    def _oi_at(self, ts: float, *, require_btc: bool = False) -> dict[tuple[str, str], ContractOI]:
+        """Latest observation per contract available by ts; callers hold the state lock."""
+        result = {}
+        for batch_ts, legs in reversed(self._oi_contract_history):
+            if not ts - MARKET_FRESHNESS_SECONDS <= batch_ts <= ts:
+                continue
+            for key, leg in legs.items():
+                if require_btc and leg.btc is None:
+                    continue
+                if ts - MARKET_FRESHNESS_SECONDS <= leg.received_at <= ts:
+                    if key not in result or leg.received_at > result[key].received_at:
+                        result[key] = leg
+        return result
+
+    def oi_view(self, ts: float) -> dict:
+        with self._lock:
+            legs = self._oi_at(ts, require_btc=True)
+        amounts = {k: v.btc for k, v in legs.items() if v.btc is not None}
+        totals = {}
+        for venue in ("binance", "bybit", "okx"):
+            values = [btc for (exchange, _), btc in amounts.items() if venue == exchange]
+            totals[venue] = sum(values) if values else None
+        return {"legs": amounts, **totals, "total": sum(amounts.values()) if amounts else None}
+
     def record_oi_snapshot(
         self,
         ts: float,
@@ -557,43 +638,34 @@ class MarketState:
         oi_okx_usdt: float | None = None,
         oi_okx_coinm: float | None = None,
         native: dict[tuple[str, str], ContractOI] | None = None,
-    ) -> float:
-        oi_bn = (
-            (oi_usdt + oi_usdc + oi_coinm)
-            if (oi_usdt is not None and oi_usdc is not None and oi_coinm is not None)
-            else None
-        )
-        oi_bb = (
-            (oi_bybit_usdt + oi_bybit_coinm)
-            if (oi_bybit_usdt is not None and oi_bybit_coinm is not None)
-            else None
-        )
-        oi_ox = (
-            (oi_okx_usdt + oi_okx_coinm)
-            if (oi_okx_usdt is not None and oi_okx_coinm is not None)
-            else None
-        )
-
+    ) -> float | None:
         with self._lock:
-            contracts = zip(OI_MARKETS, (
-                oi_usdt, oi_usdc, oi_coinm, oi_bybit_usdt, oi_bybit_coinm, oi_okx_usdt, oi_okx_coinm,
-            ))
             if native is None:
-                native = {k: ContractOI(v, "BTC", v) for k, v in contracts if v is not None}
-            self._oi_contract_history.append((ts, native.copy()))
+                values = (oi_usdt, oi_usdc, oi_coinm, oi_bybit_usdt, oi_bybit_coinm, oi_okx_usdt, oi_okx_coinm)
+                native = {k: ContractOI(v, "BTC", v) for k, v in zip(OI_MARKETS, values) if v is not None}
+            valid = {}
+            for key, leg in native.items():
+                received = ts if leg.received_at is None else leg.received_at
+                if (key in OI_MARKETS and math.isfinite(leg.quantity) and leg.quantity >= 0
+                        and ts - MARKET_FRESHNESS_SECONDS <= received <= ts):
+                    btc = leg.btc if leg.btc is not None and math.isfinite(leg.btc) and leg.btc >= 0 else None
+                    valid[key] = ContractOI(leg.quantity, leg.unit, btc, received)
+            if valid:
+                self._oi_contract_history.append((ts, valid))
+            view = self.oi_view(ts)
+            oi_bn, oi_bb, oi_ox = view["binance"], view["bybit"], view["okx"]
             if ts >= self.last_oi_ts:
-                self.oi_usdt_btc, self.oi_usdc_btc, self.oi_coinm_btc = oi_usdt, oi_usdc, oi_coinm
+                legs = [view["legs"].get(key) for key in OI_MARKETS]
+                (self.oi_usdt_btc, self.oi_usdc_btc, self.oi_coinm_btc, self.oi_bybit_usdt_btc,
+                 self.oi_bybit_coinm_btc, self.oi_okx_usdt_btc, self.oi_okx_coinm_btc) = legs
                 self.oi_total_btc = self.oi_binance_btc = oi_bn
-                self.oi_bybit_usdt_btc, self.oi_bybit_coinm_btc = oi_bybit_usdt, oi_bybit_coinm
-                self.oi_bybit_btc = oi_bb
-                self.oi_okx_usdt_btc, self.oi_okx_coinm_btc = oi_okx_usdt, oi_okx_coinm
-                self.oi_okx_btc = oi_ox
-                avail = [v for v in (oi_bn, oi_bb, oi_ox) if v is not None]
-                self.oi_global_btc = sum(avail) if avail else None
-                self.last_oi_ts = ts
+                self.oi_bybit_btc, self.oi_okx_btc = oi_bb, oi_ox
+                self.oi_global_btc = view["total"]
+                if valid:
+                    self.last_oi_ts = max(self.last_oi_ts, *(v.received_at for v in valid.values()))
 
             snap = (ts, oi_bn, oi_bb, oi_ox)
-            if any(v is not None for v in (oi_bn, oi_bb, oi_ox)):
+            if valid and view["legs"]:
                 if not self.oi_minute_history or ts >= self.oi_minute_history[-1][0]:
                     self.oi_minute_history.append(snap)
                 else:
@@ -603,6 +675,10 @@ class MarketState:
                     self.oi_minute_history.extend([dedup[k] for k in sorted(dedup)[-1600:]])
 
                 hr = int(ts // 3600)
+                if ts >= self._hourly_live_legs.get(hr, (0, {}))[0]:
+                    self._hourly_live_legs[hr] = (ts, view["legs"])
+                for old in [h for h in self._hourly_live_legs if h < hr - 168]:
+                    del self._hourly_live_legs[old]
                 prev_hr = self.oi_hourly_7d.get(hr, (None, None, None))
                 self.oi_hourly_7d[hr] = (
                     oi_bn if oi_bn is not None else prev_hr[0],
@@ -614,40 +690,34 @@ class MarketState:
                     for k in [h for h in self.oi_hourly_7d if h < cutoff]:
                         del self.oi_hourly_7d[k]
 
-        return self.oi_global_btc or 0.0
+        return view["total"]
 
     def compare_contract_oi(
         self, start_ts: float, end_ts: float, *, hourly_start: bool = False,
     ) -> dict:
         """Compare the same contracts in samples available at each endpoint."""
         with self._lock:
-            before = max((p for p in self._oi_contract_history
-                          if start_ts - MARKET_FRESHNESS_SECONDS <= p[0] <= start_ts),
-                         key=lambda p: p[0], default=None)
-            after = max((p for p in self._oi_contract_history
-                         if end_ts - MARKET_FRESHNESS_SECONDS <= p[0] <= end_ts),
-                        key=lambda p: p[0], default=None)
-            if hourly_start and before is None:
-                hour = max((t for t in self._oi_contract_hourly if start_ts - 3600 < t <= start_ts),
-                           default=None)
+            before = self._oi_at(start_ts, require_btc=True)
+            after = self._oi_at(end_ts)
+            if hourly_start:
+                hour = max((t for t in self._oi_contract_hourly if start_ts - 3600 < t <= start_ts), default=None)
                 if hour is not None:
-                    before = (hour, self._oi_contract_hourly[hour])
+                    for key, leg in self._oi_contract_hourly[hour].items():
+                        before.setdefault(key, ContractOI(leg.quantity, leg.unit, leg.btc, hour))
 
         markets = []
-        if before and after and before[0] < after[0]:
+        if before and after:
             for venue, symbol in OI_MARKETS:
                 key = (venue, symbol)
-                v0, v1 = before[1].get(key), after[1].get(key)
+                v0, v1 = before.get(key), after.get(key)
                 if (v0 is None or v1 is None or v0.unit != v1.unit
-                        or v0.quantity <= 0 or v1.quantity < 0 or not v0.btc or v0.btc <= 0):
+                        or v0.quantity <= 0 or not v0.btc or v0.btc <= 0
+                        or v0.received_at >= v1.received_at):
                     continue
                 ratio = v1.quantity / v0.quantity
-                received_start = v0.received_at if v0.received_at is not None else before[0]
-                received_end = v1.received_at if v1.received_at is not None else after[0]
-                if not (received_start <= start_ts and end_ts - MARKET_FRESHNESS_SECONDS <= received_end <= end_ts):
+                if not math.isfinite(v0.btc * ratio) or not math.isfinite((ratio - 1) * 100):
                     continue
-                if not hourly_start and start_ts - received_start > MARKET_FRESHNESS_SECONDS:
-                    continue
+                received_start, received_end = v0.received_at, v1.received_at
                 markets.append({
                     "exchange": venue, "symbol": symbol, "start_btc": v0.btc,
                     "end_btc": v0.btc * ratio, "change_pct": (ratio - 1.0) * 100.0,
@@ -656,20 +726,44 @@ class MarketState:
                 })
         start = sum(m["start_btc"] for m in markets)
         end = sum(m["end_btc"] for m in markets)
-        return {"start_ts": before[0] if before else None, "end_ts": after[0] if after else None,
+        return {"start_ts": max((m["start_received_at"] for m in markets), default=None),
+                "end_ts": max((m["end_received_at"] for m in markets), default=None),
                 "start_btc": start if markets else None, "end_btc": end if markets else None,
                 "markets": markets, "change_btc": end - start if markets else None,
                 "change_pct": (end - start) / start * 100.0 if markets else None}
 
-    def record_quotes(self, ts: float, quotes: dict) -> None:
+    def record_field(self, key: str, value, sample_ts: float, received: float) -> None:
+        num = _finite_number(value)
+        if num is None or not 0 < sample_ts <= received or (key in LS_FIELDS and num <= 0):
+            return
+        with self._lock:
+            self._field_samples[key].append((received, sample_ts, num))
+            setattr(self, key, num)
+
+    def record_quotes(self, ts: float, quotes: dict, field_times: dict | None = None) -> None:
         with self._lock:
             self._quote_history.append((ts, quotes.copy()))
+            for key in QUOTE_FIELDS:
+                if quotes.get(key) is not None:
+                    sample, received = (field_times or {}).get(key, (ts, ts))
+                    self.record_field(key, quotes[key], sample, received)
 
     def quotes_at(self, ts: float) -> dict:
         with self._lock:
             point = max((p for p in self._quote_history if ts - MARKET_FRESHNESS_SECONDS <= p[0] <= ts),
                         key=lambda p: p[0], default=None)
-        return {"sample_ts": point[0], **point[1]} if point else {}
+            result = {"sample_ts": point[0], **point[1]} if point else {}
+            ages = {}
+            for key, samples in self._field_samples.items():
+                ttl = 600 if key in LS_FIELDS else MARKET_FRESHNESS_SECONDS
+                result.pop(key, None)
+                best = max((s for s in samples if s[0] <= ts and 0 <= ts - s[1] <= ttl),
+                           key=lambda s: (s[1], s[0]), default=None)
+                if best is not None:
+                    result[key] = best[2]
+                    ages[key] = ts - best[1]
+            result["ages"] = ages
+            return result
 
     def seed_oi_hourly(
         self,
@@ -780,23 +874,43 @@ class MarketState:
         self, current_oi: float | None = None, *, now_ts: float | None = None,
     ) -> float | None:
         with self._lock:
-            if now_ts is not None and not 0 <= now_ts - self.last_oi_ts <= MARKET_FRESHNESS_SECONDS:
+            end = (max((t for t, _ in self._oi_contract_history), default=0.0)
+                   if now_ts is None else now_ts)
+            legs = self.oi_view(end)["legs"]
+            if not legs:
                 return None
-            cur_tup = (self.oi_binance_btc, self.oi_bybit_btc, self.oi_okx_btc)
-            active_idx = [i for i, v in enumerate(cur_tup) if v is not None]
-            if not active_idx:
-                return None
-            cur_sum = current_oi if current_oi is not None else sum(cur_tup[i] for i in active_idx)  # type: ignore[misc]
-            vals: list[float] = []
-            for hr_tup in self.oi_hourly_7d.values():
-                if all(hr_tup[i] is not None for i in active_idx):
-                    vals.append(sum(hr_tup[i] for i in active_idx))  # type: ignore[misc]
-            # 若全三所交集不足 12h，降级仅用 Binance 交集评估 7d 分位
-            if len(vals) < 12 and self.oi_binance_btc is not None:
-                vals = [hr_tup[0] for hr_tup in self.oi_hourly_7d.values() if hr_tup[0] is not None]
-                cur_sum = self.oi_binance_btc
+
+            def samples(keys):
+                if not keys:
+                    return []
+                history = []
+                for hr in range(int(end // 3600) - 167, int(end // 3600) + 1):
+                    latest = self._hourly_live_legs.get(hr)
+                    hourly = self._oi_contract_hourly.get(hr * 3600, {})
+                    amounts = {k: v.btc for k, v in hourly.items() if v.btc is not None}
+                    if latest and latest[0] <= end and keys.issubset(latest[1]):
+                        amounts = latest[1]
+                    if all(k in amounts for k in keys):
+                        history.append(sum(amounts[k] for k in keys))
+                        continue
+                    # Legacy hourly totals are comparable only for whole venues.
+                    venues = {k[0] for k in keys}
+                    full = {k for k in OI_MARKETS if k[0] in venues}
+                    totals = self.oi_hourly_7d.get(hr)
+                    if keys == full and totals and not latest and not hourly:
+                        parts = [v for venue, v in zip(("binance", "bybit", "okx"), totals) if venue in venues]
+                        if all(v is not None for v in parts):
+                            history.append(sum(parts))
+                return history
+
+            keys = set(legs)
+            vals = samples(keys)
+            if len(vals) < 12:
+                keys = {k for k in keys if k[0] == "binance"}
+                vals = samples(keys)
             if len(vals) < 12:
                 return None
+            cur_sum = current_oi if current_oi is not None and keys == set(legs) else sum(legs[k] for k in keys)
         less_eq = sum(1 for v in vals if v <= cur_sum)
         return 100.0 * less_eq / len(vals)
 
@@ -811,32 +925,23 @@ class MarketState:
                 or self.coinm_mark
             )
 
-    def to_metric_row(self, minute_ts: int) -> dict:
+    def to_metric_row(self, minute_ts: int, observed_at: float | None = None) -> dict:
         with self._lock:
+            ts = minute_ts if observed_at is None else observed_at
+            quotes = self.quotes_at(ts)
+            oi = self.oi_view(ts)
             return {
                 "minute_ts": minute_ts,
                 "usdt_mark": self.usdt_mark,
                 "usdt_index": self.usdt_index,
                 "coinm_mark": self.coinm_mark,
-                "usdt_basis_pct": self.usdt_basis_pct,
-                "coinm_basis_pct": self.coinm_basis_pct,
-                "usdt_funding_pct": self.usdt_funding_pct,
-                "coinm_funding_pct": self.coinm_funding_pct,
-                "oi_usdt_btc": self.oi_usdt_btc,
-                "oi_usdc_btc": self.oi_usdc_btc,
-                "oi_coinm_btc": self.oi_coinm_btc,
-                "oi_total_btc": self.oi_total_btc,
-                "top_ls_usdt": self.top_ls_usdt,
-                "global_ls_usdt": self.global_ls_usdt,
-                "top_ls_coinm": self.top_ls_coinm,
-                "global_ls_coinm": self.global_ls_coinm,
-                "oi_bybit_btc": self.oi_bybit_btc,
-                "oi_okx_btc": self.oi_okx_btc,
-                "oi_global_btc": self.oi_global_btc,
-                "bybit_funding_pct": self.bybit_funding_pct,
-                "okx_funding_pct": self.okx_funding_pct,
                 "coinbase_price": self.coinbase_price,
-                "coinbase_premium_cg_pct": self.coinbase_premium_pct,
+                "coinbase_premium_cg_pct": quotes.get("coinbase_premium_pct"),
+                **{key: quotes.get(key) for key in (*LS_FIELDS, *QUOTE_FIELDS)},
+                **{name: oi["legs"].get(key) for name, key in zip(
+                    ("oi_usdt_btc", "oi_usdc_btc", "oi_coinm_btc"), OI_MARKETS)},
+                "oi_total_btc": oi["binance"], "oi_bybit_btc": oi["bybit"],
+                "oi_okx_btc": oi["okx"], "oi_global_btc": oi["total"],
             }
 
 
@@ -1049,7 +1154,10 @@ def handle_ws_message(raw: str | bytes, forced_venue: str | None, state: MarketS
                     state.feed_health.seen(name, liq.arrival, liq.ts or None, liquidation=True)
                 on_liq(liq)
         elif ev_type == "kline":
-            parsed = parse_kline_ws(m, forced_venue=forced_venue)
+            try:
+                parsed = parse_kline_ws(m, forced_venue=forced_venue)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
             if parsed:
                 venue, bar = parsed
                 state.klines.upsert(venue, bar)
@@ -1127,6 +1235,7 @@ class MarketCollector:
             name="coinbase", max_rpm=int(sf.get("coinbase_max_rpm", 12)),
             min_gap_s=min_gap, weight_soft=0, weight_hard=0, on_circuit_trip=on_circuit_trip,
         )
+        self.last_fast_seconds = 0.0
         self._fast_lock = threading.Lock()
         self._last_fast_ts = 0.0
 
@@ -1194,78 +1303,79 @@ class MarketCollector:
             with self.state._lock:
                 ts_now = time.time()
                 pu = res.get("prem_usdt")
-                usdt_basis = coinm_basis = usdt_funding = coinm_funding = cm_mark = None
-                if isinstance(pu, dict):
-                    mk = float(pu.get("markPrice") or 0)
-                    ix = float(pu.get("indexPrice") or 0)
-                    fr = pu.get("lastFundingRate")
-                    if mk > 0:
-                        self.state.usdt_mark = mk
-                    if ix > 0:
-                        self.state.usdt_index = ix
-                    if mk > 0 and ix > 0:
-                        usdt_basis = self.state.usdt_basis_pct = (mk / ix - 1.0) * 100.0
-                    if fr not in (None, ""):
-                        usdt_funding = self.state.usdt_funding_pct = float(fr) * 100.0
+                cm_mark = None
+                quote_values = {}
+                field_times = {}
+
+                def quote(key, value, endpoint, payload, time_field):
+                    if value is None or not math.isfinite(value):
+                        return
+                    received = timings[endpoint][1]
+                    sample = _liquidation_timestamp(payload.get(time_field))
+                    if not 0 < sample <= received or ts_now - sample > MARKET_FRESHNESS_SECONDS:
+                        return
+                    quote_values[key] = value
+                    field_times[key] = (sample, received)
 
                 pc = res.get("prem_coinm")
                 if isinstance(pc, list):
                     pc = pc[0] if pc else {}
-                if isinstance(pc, dict) and pc:
-                    mk = float(pc.get("markPrice") or 0)
-                    ix = float(pc.get("indexPrice") or 0)
-                    fr = pc.get("lastFundingRate")
-                    if mk > 0:
-                        cm_mark = self.state.coinm_mark = mk
-                    if ix > 0:
-                        self.state.coinm_index = ix
-                    if mk > 0 and ix > 0:
-                        coinm_basis = self.state.coinm_basis_pct = (mk / ix - 1.0) * 100.0
-                    if fr not in (None, ""):
-                        coinm_funding = self.state.coinm_funding_pct = float(fr) * 100.0
+                for prefix, endpoint, payload in (("usdt", "prem_usdt", pu), ("coinm", "prem_coinm", pc)):
+                    if not isinstance(payload, dict):
+                        continue
+                    symbol = "BTCUSDT" if prefix == "usdt" else "BTCUSD_PERP"
+                    sample = _liquidation_timestamp(payload.get("time"))
+                    if (payload.get("symbol", symbol) != symbol or not 0 < sample <= timings[endpoint][1]
+                            or ts_now - sample > MARKET_FRESHNESS_SECONDS):
+                        continue
+                    mk = _finite_number(payload.get("markPrice"))
+                    ix = _finite_number(payload.get("indexPrice"))
+                    fr = _finite_number(payload.get("lastFundingRate"))
+                    if mk and mk > 0:
+                        setattr(self.state, prefix + "_mark", mk)
+                        if prefix == "coinm":
+                            cm_mark = mk
+                    if ix and ix > 0:
+                        setattr(self.state, prefix + "_index", ix)
+                        if mk and mk > 0:
+                            quote(prefix + "_basis_pct", (mk / ix - 1) * 100, endpoint, payload, "time")
+                    if fr is not None:
+                        quote(prefix + "_funding_pct", fr * 100, endpoint, payload, "time")
 
-                oi_u = _finite_number((res.get("oi_usdt") or {}).get("openInterest"))
-                oi_uc = _finite_number((res.get("oi_usdc") or {}).get("openInterest"))
-                cm_contracts = _finite_number((res.get("oi_coinm") or {}).get("openInterest"))
+                def bn_oi(endpoint, symbol):
+                    payload = res.get(endpoint)
+                    if isinstance(payload, dict) and payload.get("symbol", symbol) == symbol:
+                        return _finite_number(payload.get("openInterest"))
+                    return None
+
+                oi_u = bn_oi("oi_usdt", "BTCUSDT")
+                oi_uc = bn_oi("oi_usdc", "BTCUSDC")
+                cm_contracts = bn_oi("oi_coinm", "BTCUSD_PERP")
                 oi_cm = cm_contracts * 100.0 / cm_mark if cm_contracts is not None and cm_mark else None
 
-                # Bybit
-                oi_bb_u = oi_bb_cm = bb_inverse_usd = None
-                bb_lin = (res.get("bb_lin") or {}).get("result", {}).get("list") or []
-                if bb_lin:
-                    tk = bb_lin[0]
-                    oi_bb_u = _bybit_single_oi(tk)
-                    if tk.get("fundingRate") not in (None, ""):
-                        self.state.bybit_funding_pct = float(tk["fundingRate"]) * 100.0
-                bb_inv = (res.get("bb_inv") or {}).get("result", {}).get("list") or []
-                if bb_inv:
-                    tk = bb_inv[0]
-                    bb_inverse_usd = _bybit_single_oi(tk)
-                    oi_bb_cm = _bybit_single_oi(tk, value=True)
-                    if tk.get("fundingRate") not in (None, ""):
-                        self.state.bybit_coinm_funding_pct = float(tk["fundingRate"]) * 100.0
+                bb_lin = _instrument(_rows(res.get("bb_lin"), "result", "list"), "symbol", "BTCUSDT")
+                bb_inv = _instrument(_rows(res.get("bb_inv"), "result", "list"), "symbol", "BTCUSD")
+                oi_bb_u = _bybit_single_oi(bb_lin)
+                bb_inverse_usd = _bybit_single_oi(bb_inv)
+                oi_bb_cm = _bybit_single_oi(bb_inv, value=True)
+                for tk, endpoint, field in ((bb_lin, "bb_lin", "bybit_funding_pct"),
+                                            (bb_inv, "bb_inv", "bybit_coinm_funding_pct")):
+                    fr = _finite_number(tk.get("fundingRate"))
+                    if fr is not None:
+                        quote(field, fr * 100, endpoint, res[endpoint], "time")
 
-                # OKX
-                oi_ox_u = oi_ox_cm = ox_inverse_contracts = None
-                ox_u_list = (res.get("ox_oi_u") or {}).get("data") or []
-                if ox_u_list and ox_u_list[0].get("oiCcy") not in (None, ""):
-                    oi_ox_u = float(ox_u_list[0]["oiCcy"])
-                ox_c_list = (res.get("ox_oi_c") or {}).get("data") or []
-                if ox_c_list:
-                    ox_inverse_contracts = _finite_number(ox_c_list[0].get("oi"))
-                    oi_ox_cm = _finite_number(ox_c_list[0].get("oiCcy"))
-                ox_fr_list = (res.get("ox_fr") or {}).get("data") or []
-                if ox_fr_list and ox_fr_list[0].get("fundingRate") not in (None, ""):
-                    self.state.okx_funding_pct = float(ox_fr_list[0]["fundingRate"]) * 100.0
+                ox_u = _instrument(_rows(res.get("ox_oi_u"), "data"), "instId", "BTC-USDT-SWAP")
+                ox_c = _instrument(_rows(res.get("ox_oi_c"), "data"), "instId", "BTC-USD-SWAP")
+                ox_fr = _instrument(_rows(res.get("ox_fr"), "data"), "instId", "BTC-USDT-SWAP")
+                oi_ox_u = _finite_number(ox_u.get("oiCcy"))
+                oi_ox_cm = _finite_number(ox_c.get("oiCcy"))
+                ox_inverse_contracts = _finite_number(ox_c.get("oi"))
+                fr = _finite_number(ox_fr.get("fundingRate"))
+                if fr is not None:
+                    quote("okx_funding_pct", fr * 100, "ox_fr", ox_fr, "ts")
 
                 spot_quotes = self._spot_quotes(res, timings, ts_now)
-                self.state.record_quotes(ts_now, {
-                    "usdt_basis_pct": usdt_basis,
-                    "coinm_basis_pct": coinm_basis,
-                    "usdt_funding_pct": usdt_funding,
-                    "coinm_funding_pct": coinm_funding,
-                    **spot_quotes,
-                })
+                self.state.record_quotes(ts_now, {**quote_values, **spot_quotes}, field_times)
                 amounts = (
                     (oi_u, "BTC", oi_u), (oi_uc, "BTC", oi_uc), (cm_contracts, "contracts", oi_cm),
                     (oi_bb_u, "BTC", oi_bb_u), (bb_inverse_usd, "USD", oi_bb_cm),
@@ -1286,7 +1396,8 @@ class MarketCollector:
                     oi_okx_usdt=oi_ox_u, oi_okx_coinm=oi_ox_cm,
                     native=native_oi,
                 )
-            if res:
+            self.last_fast_seconds = max(0.0, ts_now - now)
+            if native_oi or quote_values or spot_quotes["spot_quote_times"]:
                 self._last_fast_ts = ts_now
                 return True
             return False
@@ -1358,24 +1469,21 @@ class MarketCollector:
                 except Exception as e:
                     log.debug("poll_ls %s error: %s", k, e)
 
-        def _latest_ratio(rows) -> float | None:
-            if isinstance(rows, list) and rows:
-                return float(rows[-1]["longShortRatio"])
-            return None
-
+        updated = False
         with self.state._lock:
-            for key, attr in (
-                ("top_u", "top_ls_usdt"),
-                ("glob_u", "global_ls_usdt"),
-                ("top_c", "top_ls_coinm"),
-                ("glob_c", "global_ls_coinm"),
-            ):
-                val = _latest_ratio(res.get(key))
-                if val is not None:
-                    setattr(self.state, attr, val)
-            if res:
-                self.state.last_ls_ts = time.time()
-        return bool(res)
+            received = time.time()
+            for key, attr in zip(("top_u", "glob_u", "top_c", "glob_c"), LS_FIELDS):
+                rows = res.get(key)
+                if not isinstance(rows, list) or not rows or not isinstance(rows[-1], dict):
+                    continue
+                latest = rows[-1]
+                ts = _liquidation_timestamp(latest.get("timestamp"))
+                val = _finite_number(latest.get("longShortRatio"))
+                if val is not None and val > 0 and 0 < ts <= received:
+                    self.state.record_field(attr, val, ts, received)
+                    self.state.last_ls_ts = max(self.state.last_ls_ts, ts)
+                    updated = True
+        return updated
 
     def warmup(self, db: Database | None = None, hours_kline: int = 8) -> dict:
         """启动历史暖机：回填 Binance 1m K线/多空比 + 三所 7d 1h OI + Coinbase 近5.8h 现货溢价。"""
@@ -1418,15 +1526,15 @@ class MarketCollector:
         # 补抓 OKX 第 2 页把 100h 拉满至 ~168h
         if s_cfg.get("okx_enabled", True):
             for key, inst_id in (("ox_oi_h_u", "BTC-USDT-SWAP"), ("ox_oi_h_c", "BTC-USD-SWAP")):
-                rows = (raw.get(key) or {}).get("data") or []
-                if len(rows) >= 90:
+                rows = _rows(raw.get(key), "data")
+                if len(rows) >= 90 and isinstance(rows[-1], list) and rows[-1]:
                     oldest = rows[-1][0]
                     try:
                         p2 = self.okx.get(
                             "/api/v5/rubik/stat/contracts/open-interest-history",
                             {"instId": inst_id, "period": "1H", "limit": 72, "end": oldest},
                         )
-                        rows.extend((p2 or {}).get("data") or [])
+                        rows.extend(_rows(p2, "data"))
                     except Exception as e:
                         summary["errors"].append(f"{key}_p2: {e}")
 
@@ -1438,8 +1546,11 @@ class MarketCollector:
             if not isinstance(rows, list):
                 continue
             for r in rows:
-                bar = parse_kline_rest(r, venue)
-                if (bar.minute_idx + 1) * 60 > cutoff:
+                try:
+                    bar = parse_kline_rest(r, venue)
+                except (IndexError, TypeError, ValueError, OverflowError):
+                    continue
+                if not _valid_bar(bar) or (bar.minute_idx + 1) * 60 > cutoff:
                     continue
                 self.state.klines.upsert(venue, bar)
                 summary["klines"] += 1
@@ -1461,10 +1572,13 @@ class MarketCollector:
         # 2) 使用同一分钟的两所现货收盘价回填 CB 溢价
         cb_rows = raw.get("cb_candles")
         if isinstance(cb_rows, list):
-            for c in sorted(cb_rows, key=lambda x: x[0]):
+            for c in sorted((r for r in cb_rows if isinstance(r, list) and r),
+                            key=lambda r: _finite_number(r[0]) or 0):
                 try:
                     t_sec, cb_close = int(c[0]), float(c[4])
-                except (IndexError, TypeError, ValueError):
+                except (IndexError, TypeError, ValueError, OverflowError):
+                    continue
+                if not math.isfinite(cb_close) or cb_close <= 0:
                     continue
                 m_idx = t_sec // 60
                 bn_p = spot_closes.get(m_idx)
@@ -1479,44 +1593,32 @@ class MarketCollector:
                     summary["cb_points"] += 1
 
         # 3) 对齐三所 7 天 1h 历史 OI
-        bn_px_hr: dict[int, float] = {}
-        u_map: dict[int, float] = {}
-        for r in (raw.get("oi_h_usdt") or []):
-            hr = int(r["timestamp"]) // 3600000
-            btc = float(r["sumOpenInterest"])
-            usd = float(r.get("sumOpenInterestValue") or 0)
-            u_map[hr] = btc
-            if btc > 0 and usd > 0:
-                bn_px_hr[hr] = usd / btc
-        uc_map = {int(r["timestamp"]) // 3600000: float(r["sumOpenInterest"]) for r in (raw.get("oi_h_usdc") or [])}
-        cm_map = {int(r["timestamp"]) // 3600000: float(r["sumOpenInterestValue"]) for r in (raw.get("oi_h_coinm") or [])}
-        cm_native = {int(r["timestamp"]) // 3600000: _finite_number(r.get("sumOpenInterest"))
-                     for r in (raw.get("oi_h_coinm") or [])}
+        def history(rows, time_key, value_key, convert=_finite_number):
+            values = {}
+            for row in rows if isinstance(rows, list) else ():
+                try:
+                    ts = _liquidation_timestamp(row[time_key])
+                    value = convert(row[value_key]) if value_key is not None else convert(row)
+                except (IndexError, KeyError, TypeError, AttributeError, ValueError):
+                    continue
+                if 0 < ts <= cutoff and value is not None and math.isfinite(value) and value >= 0:
+                    values[int(ts // 3600)] = value
+            return values
 
-        bb_u_map = {
-            int(r["timestamp"]) // 3600000: oi
-            for r in ((raw.get("bb_oi_h_u") or {}).get("result", {}).get("list") or [])
-            if (oi := _bybit_single_oi(r)) is not None
-        }
-        bb_c_usd_map = {
-            int(r["timestamp"]) // 3600000: oi
-            for r in ((raw.get("bb_oi_h_c") or {}).get("result", {}).get("list") or [])
-            if (oi := _bybit_single_oi(r)) is not None
-        }
-        ox_u_map = {
-            int(r[0]) // 3600000: float(r[2])
-            for r in ((raw.get("ox_oi_h_u") or {}).get("data") or [])
-            if len(r) >= 3
-        }
-        ox_c_map = {
-            int(r[0]) // 3600000: float(r[2])
-            for r in ((raw.get("ox_oi_h_c") or {}).get("data") or [])
-            if len(r) >= 3
-        }
-        ox_c_native = {
-            int(r[0]) // 3600000: _finite_number(r[1])
-            for r in ((raw.get("ox_oi_h_c") or {}).get("data") or []) if len(r) >= 3
-        }
+        u_map = history(raw.get("oi_h_usdt"), "timestamp", "sumOpenInterest")
+        usd_map = history(raw.get("oi_h_usdt"), "timestamp", "sumOpenInterestValue")
+        bn_px_hr = {hr: usd_map[hr] / btc for hr, btc in u_map.items() if btc and usd_map.get(hr)}
+        uc_map = history(raw.get("oi_h_usdc"), "timestamp", "sumOpenInterest")
+        cm_map = history(raw.get("oi_h_coinm"), "timestamp", "sumOpenInterestValue")
+        cm_native = history(raw.get("oi_h_coinm"), "timestamp", "sumOpenInterest")
+
+        bb_u_map = history(_rows(raw.get("bb_oi_h_u"), "result", "list"),
+                           "timestamp", None, _bybit_single_oi)
+        bb_c_usd_map = history(_rows(raw.get("bb_oi_h_c"), "result", "list"),
+                               "timestamp", None, _bybit_single_oi)
+        ox_u_map = history(_rows(raw.get("ox_oi_h_u"), "data"), 0, 2)
+        ox_c_map = history(_rows(raw.get("ox_oi_h_c"), "data"), 0, 2)
+        ox_c_native = history(_rows(raw.get("ox_oi_h_c"), "data"), 0, 1)
 
         all_hrs = sorted(set(u_map) | set(uc_map) | set(cm_map) | set(bb_u_map) | set(bb_c_usd_map)
                          | set(ox_u_map) | set(ox_c_map))
@@ -1569,13 +1671,16 @@ class MarketCollector:
         ):
             rows = raw.get(key)
             if isinstance(rows, list) and rows:
-                with self.state._lock:
-                    setattr(self.state, col, float(rows[-1]["longShortRatio"]))
-                    self.state.last_ls_ts = time.time()
                 for r in rows:
-                    m_ts = (int(r["timestamp"]) // 60000) * 60
-                    rec = db_minutes.setdefault(m_ts, {"minute_ts": m_ts})
-                    rec[col] = float(r["longShortRatio"])
+                    if not isinstance(r, dict):
+                        continue
+                    sample = _liquidation_timestamp(r.get("timestamp"))
+                    ratio = _finite_number(r.get("longShortRatio"))
+                    if not 0 < sample <= cutoff or ratio is None or ratio <= 0:
+                        continue
+                    self.state.record_field(col, ratio, sample, cutoff)
+                    m_ts = int(sample // 60) * 60
+                    db_minutes.setdefault(m_ts, {"minute_ts": m_ts})[col] = ratio
                     summary["ls_points"] += 1
 
         # 5) 立刻刷新当前最新实时多所 OI、基差、费率与 CB 溢价
@@ -1585,6 +1690,39 @@ class MarketCollector:
             db.upsert_metrics_bulk(db_minutes.values())
 
         return summary
+
+    def recover_retest_bars(self, db: Database, spec: dict) -> list[Bar1m]:
+        """Recover closed BTCUSDT bars inside one original retest interval."""
+        start, end = int(spec["start_ts"]), int(spec["deadline_ts"])
+        if end > time.time() or not 0 < end - start <= 3600:
+            return []
+        bars = {}
+        for row in db.get_metrics_range(start, end - 60):
+            low, high, close = (row[k] for k in ("usdt_low", "usdt_high", "usdt_close"))
+            if all(isinstance(v, (float, int)) and math.isfinite(v) for v in (low, high, close)) and 0 < low <= close <= high:
+                idx = row["minute_ts"] // 60
+                # Retest reads high/low/close only. These bars never enter the live market cache.
+                bars[idx] = Bar1m(idx, close, high, low, close, 0, 0, 0)
+        bars.update((bar.minute_idx, bar) for bar in self.state.klines.closed_bars("USDT", start, end))
+        missing = set(range(start // 60, end // 60)) - bars.keys()
+        if not missing:
+            return list(bars.values())
+        rows = self.fapi.get("/fapi/v1/klines", {"symbol": "BTCUSDT", "interval": "1m",
+                             "startTime": min(missing) * 60000, "endTime": (max(missing) + 1) * 60000 - 1,
+                             "limit": max(missing) - min(missing) + 1})
+        updates = []
+        for row in rows if isinstance(rows, list) else ():
+            try:
+                bar = parse_kline_rest(row, "USDT")
+            except (IndexError, TypeError, ValueError, OverflowError):
+                continue
+            if bar.minute_idx in missing and _valid_bar(bar):
+                bars[bar.minute_idx] = bar
+                updates.append({"minute_ts": bar.minute_idx * 60, "usdt_low": bar.low,
+                                "usdt_high": bar.high, "usdt_close": bar.close})
+        if updates:
+            db.upsert_metrics_bulk(updates)
+        return list(bars.values())
 
     def probe(self) -> dict:
         """自检 4 家交易所全部 WS 握手与公开 REST 端点连通性。"""
@@ -1819,7 +1957,11 @@ class MarketCollector:
                             elif msg.get("event") == "error":
                                 log.warning("[%s] subscription failed: %s", name, msg.get("code"))
                                 break
-                            for liq in parse_okx_liquidations(msg):
+                            for liq in parse_okx_liquidations(msg, self.state.okx_parse_issues, self.state.okx_issue_samples):
+                                signature = (liq.symbol, liq.ts, liq.side, liq.price, liq.qty_btc)
+                                if signature in self.state.okx_recent_details:
+                                    self.state.okx_parse_issues["possible_repeat"] += 1
+                                self.state.okx_recent_details.append(signature)
                                 self.state.last_ws_ts = time.time()
                                 self.state.feed_health.ready(name, liq.arrival)
                                 self.state.feed_health.seen(name, liq.arrival, liq.ts or None, liquidation=True)
@@ -1864,7 +2006,7 @@ class MarketCollector:
 
                 cur_min_ts = (int(now) // 60) * 60
                 if cur_min_ts > last_saved_min:
-                    row = self.state.to_metric_row(cur_min_ts)
+                    row = self.state.to_metric_row(cur_min_ts, now)
                     # Store completed flows separately from the current REST sample.
                     first = max(cur_min_ts - 960 * 60,
                                 (last_saved_min if last_saved_min >= 0 else cur_min_ts - 60) - 60)

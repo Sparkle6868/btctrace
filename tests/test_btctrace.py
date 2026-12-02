@@ -1,6 +1,9 @@
+import asyncio
 import io
 import json
+import subprocess
 import sys
+import threading
 import tempfile
 import time
 import unittest
@@ -40,6 +43,8 @@ class TestUnitAndCoinMMath(unittest.TestCase):
             "e": "forceOrder",
             "o": {"s": "ETHUSDT", "S": "SELL", "ap": "3000", "z": "10", "T": 1700000000000},
         }
+        self.assertIsNone(col.parse_btc_force_order(alt_msg))
+        alt_msg["o"]["s"] = "BTCDOMUSDT"
         self.assertIsNone(col.parse_btc_force_order(alt_msg))
 
         # Coin-M BTCUSD_PERP: 1 contract = $100
@@ -161,6 +166,7 @@ class TestExhaustionAndClusters(unittest.TestCase):
             st_a.global_ls_usdt = 0.95
         for m in range(cur_min - 4, cur_min + 1):
             st_a.klines.upsert("SPOT", col.Bar1m(m, 60100, 60200, 60000, 60150, 4_000_000.0, 3_250_000.0, 2_500_000.0 / 5.0))
+        st_a.record_field("global_ls_usdt", st_a.global_ls_usdt, now, now)
         ev_a = {
             "started_at": now - 20, "total_usd": 1_200_000.0, "long_usd": 1_150_000.0,
             "short_usd": 50_000.0, "coinm_usd": 250_000.0, "active_seconds": 10, "dominant_side": "LONG",
@@ -183,6 +189,7 @@ class TestExhaustionAndClusters(unittest.TestCase):
             st_b.global_ls_usdt = 2.6
         for m in range(cur_min - 4, cur_min + 1):
             st_b.klines.upsert("SPOT", col.Bar1m(m, 60500, 60550, 59900, 59950, 4_000_000.0, 1_400_000.0, -1_200_000.0))
+        st_b.record_field("global_ls_usdt", st_b.global_ls_usdt, now, now)
         ev_b = {
             "started_at": now - 20, "total_usd": 1_200_000.0, "long_usd": 1_150_000.0,
             "short_usd": 50_000.0, "coinm_usd": 100_000.0, "active_seconds": 9, "dominant_side": "LONG",
@@ -351,6 +358,10 @@ class TestEventEvidenceAndRetest(unittest.TestCase):
             state = col.MarketState()
             det = az.BtcPulseDetector(cfg, db, state)
 
+            for group in az.liquidation_feeds(cfg).values():
+                for feed in group:
+                    state.feed_health.ready(feed, now - 61)
+
             def send(ts, arrival, exchange="binance", usd=100_000, price=61_449):
                 det.on_liq(col.Liq(ts, arrival, "BTCUSDT", "USDT", "SHORT", price, 1, usd, exchange))
 
@@ -392,6 +403,21 @@ class TestEventEvidenceAndRetest(unittest.TestCase):
                 self.assertIn("触发至收口 86s", tg.msg_event_close(event, "closed"))
             finally:
                 db.close()
+
+    def test_live_clock_boundary_and_historical_as_of(self) -> None:
+        self.assertIsNone(col.liquidation_time_issue(1000, 1060, 60))
+        self.assertEqual(col.liquidation_time_issue(1000, 1061, 60), "stale_event_time")
+        self.assertEqual(col.liquidation_time_issue(1000.001, 1000, 60), "future_event_time")
+        db = db_mod.Database(":memory:")
+        self.addCleanup(db.close)
+        db.insert_liquidations([
+            (ts, "BTC-USDT-SWAP", "USDT", "LONG", 60000, 1, 60000, "okx", arrival)
+            for ts, arrival in ((1000, 1061), (1001, 1101), (1050, 1000), (1002, None), (0, 1000))
+        ])
+        rows = az._historical_liquidations(db, {}, 0, 1100)
+        self.assertEqual([r["ts"] for r in rows], [1000, 1002])
+        pre = az.evaluate_precursor(col.MarketState(), db, {}, now_ts=1100)
+        self.assertEqual(pre["pre_liq_usd"], 60000)
 
     def test_rolling_window_expires_out_of_order_events_and_caps_clock_skew(self) -> None:
         window = az.BtcRollingWindow(60)
@@ -482,14 +508,108 @@ class TestEventEvidenceAndRetest(unittest.TestCase):
         idx = start // 60
         state.klines.upsert("USDT", col.Bar1m(idx + 1, 60_030, 60_080, 60_000, 60_030, 0, 0, 0))
         self.assertIsNone(az.evaluate_retest(spec, state, start + 120))
-        self.assertEqual(az.evaluate_retest(spec, state, start + 135)["status"], "insufficient")
+        self.assertIsNone(az.evaluate_retest(spec, state, start + 135))
         state.klines.upsert("USDT", col.Bar1m(idx, 60_000, 60_030, 59_980, 60_000, 0, 0, 0))
-        self.assertEqual(az.evaluate_retest(spec, state, start + 120)["status"], "invalidated")
+        self.assertEqual(az.evaluate_retest(spec, state, start + 180)["status"], "invalidated")
         state.klines.upsert("USDT", col.Bar1m(idx + 1, 60_000, 60_030, 59_980, 60_000, 0, 0, 0))
         self.assertEqual(az.evaluate_retest(spec, state, start + 120)["status"], "expired")
 
 
 class TestMarketDataQuality(unittest.TestCase):
+    def test_fast_poll_empty_and_malformed_legs_at_collector_entry(self):
+        state = col.MarketState()
+        collector = col.MarketCollector(_make_cfg(":memory:"), state)
+        def initial(endpoint, params):
+            if endpoint.endswith("openInterest"):
+                return {"openInterest": 50}
+            if endpoint.endswith("open-interest"):
+                return {"data": [{"instId": "ETH-USDT-SWAP", "oiCcy": "9999"},
+                                 {"instId": "BTC-USDT-SWAP", "oiCcy": "20"}]}
+            return {}
+        with mock.patch.object(col.ExchangeREST, "get", side_effect=initial), mock.patch.object(col.time, "time", return_value=1000):
+            self.assertTrue(collector.poll_fast())
+        self.assertEqual(state.oi_view(1000)["total"], 120)
+        with mock.patch.object(col.ExchangeREST, "get", side_effect=OSError("offline")), mock.patch.object(col.time, "time", return_value=1060):
+            self.assertFalse(collector.poll_fast())
+        with mock.patch.object(col.ExchangeREST, "get", return_value={}), mock.patch.object(col.time, "time", return_value=1070):
+            self.assertFalse(collector.poll_fast())
+        self.assertEqual(state.last_oi_ts, 1000)
+        self.assertEqual(state.oi_view(1180)["total"], 120)
+        self.assertIsNone(state.oi_view(1181)["total"])
+
+    def test_partial_oi_percentile_uses_identical_historical_legs(self):
+        state = col.MarketState()
+        now = 1700000040
+        for i in range(1, 15):
+            state.record_oi_snapshot(now - i * 3600, i, 9000, 1000)
+        state.record_oi_snapshot(now, 20, None, None)
+        self.assertEqual(state.oi_7d_percentile(now_ts=now), 100)
+        self.assertIsNone(state.oi_7d_percentile(now_ts=now+181))
+
+    def test_coverage_excludes_disconnected_minutes_but_counts_connected_quiet(self):
+        db = db_mod.Database(":memory:")
+        self.addCleanup(db.close)
+        state = col.MarketState()
+        cfg = _make_cfg(":memory:")
+        cfg["source"].update(okx_enabled=False, bybit_enabled=False)
+        det = az.BtcPulseDetector(cfg, db, state)
+        det.baseline.start_idx = 100
+        det.min_base_min = 1
+        for feed in ("fstream", "dstream"):
+            state.feed_health.ready(feed, 6000)
+        det.baseline.add(6001, 100)
+        state.feed_health.down("dstream", 6125)
+        state.feed_health.ready("dstream", 6175)
+        det.baseline.add(6140, 1000)
+        healthy, avg = det.baseline_evidence(6300)
+        self.assertFalse(healthy)  # 3 / 4 complete historical minutes
+        self.assertAlmostEqual(avg, 100 / 3)
+        det.window.total = det.min_total * 0.6
+        det.window.second_counts = dict.fromkeys(range(det.min_active_s), 1)
+        self.assertIsNone(det._should_trigger(6300))
+        det.window.total = det.min_total
+        self.assertEqual(det._should_trigger(6300), "notional")
+
+    def test_field_freshness_and_partial_poll_do_not_refresh_other_fields(self):
+        state = col.MarketState()
+        state.record_field("global_ls_usdt", 2.5, 1000, 1010)
+        state.record_quotes(1020, {"usdt_basis_pct": 0.2, "usdt_funding_pct": 0.03})
+        state.record_quotes(1190, {"usdt_funding_pct": 0})
+        row = state.to_metric_row(1200, 1201)
+        self.assertIsNone(row["usdt_basis_pct"])
+        self.assertEqual(row["usdt_funding_pct"], 0)
+        self.assertEqual(row["global_ls_usdt"], 2.5)
+        self.assertNotIn("global_ls_usdt", state.quotes_at(1601))
+        state.record_field("global_ls_usdt", float("nan"), 1601, 1601)
+        self.assertNotIn("global_ls_usdt", state.quotes_at(1601))
+
+    def test_okx_batch_isolates_bad_details_and_keeps_ambiguous_repeats(self):
+        good = {"bkPx": "60000", "sz": "25", "posSide": "long", "side": "sell", "ts": "1000000"}
+        issues = col.Counter()
+        details = [good, {**good, "sz": "bad"}, {**good, "bkPx": "nan"},
+                   {**good, "side": "buy"}, {**good, "sz": "1e308", "bkPx": "1e308"}, good]
+        msg = {"arg": {"channel": "liquidation-orders"}, "data": [{"instId": "BTC-USDT-SWAP", "details": details}]}
+        result = col.parse_okx_liquidations(msg, issues)
+        self.assertEqual([x.notional_usd for x in result], [15000, 15000])
+        self.assertEqual(issues, {"invalid_price_or_size": 2, "conflicting_side": 1, "invalid_conversion": 1})
+
+    def test_partial_oi_and_empty_poll_preserve_real_observation_times(self) -> None:
+        s = col.MarketState()
+        s.record_oi_snapshot(1000, 10, 20, 30)
+        s.record_oi_snapshot(1060, 15, None, None)
+        s.record_oi_snapshot(1070, None, None, None)
+        self.assertEqual(s.oi_binance_btc, 65)
+        self.assertEqual(s.last_oi_ts, 1060)
+        delta = s.compare_contract_oi(1000, 1070)
+        self.assertAlmostEqual(delta["change_btc"], 5)
+        self.assertEqual(len(delta["markets"]), 1)
+        self.assertIsNone(s.compare_contract_oi(1060, 1070)["change_pct"])
+        self.assertEqual(s.oi_view(1180)["total"], 65)
+        self.assertEqual(s.oi_view(1181)["total"], 15)
+        s.record_oi_snapshot(1190, 0, None, None)
+        self.assertEqual(s.oi_binance_btc, 0)
+        self.assertIsNone(s.oi_view(1371)["total"])
+
     def test_native_inverse_oi_ignores_price_revaluation(self) -> None:
         state = col.MarketState()
         inverse = ("binance", "BTCUSD_PERP")
@@ -646,7 +766,8 @@ class TestBedtimeAndMorningReports(unittest.TestCase):
         cur_hr = int(now // 3600)
         # Seed 168h OI ranging 100k..125k, then jump to 132k (99th percentile)
         pts = [(cur_hr - i, 60_000.0 + (i % 10) * 1500.0, 15_000.0, 25_000.0) for i in range(168, 1, -1)]
-        st.seed_oi_hourly(pts)
+        with mock.patch.object(col.time, "time", return_value=now):
+            st.seed_oi_hourly(pts)
         st.record_oi_snapshot(now - 4 * 3600, 77_000.0, 19_000.0, 28_000.0)  # 124k
         st.record_oi_snapshot(now, 83_000.0, 20_000.0, 29_000.0)             # 132k (+6.45% in 4h)
         with st._lock:
@@ -654,6 +775,8 @@ class TestBedtimeAndMorningReports(unittest.TestCase):
             st.top_ls_usdt = 1.4
             st.usdt_funding_pct = 0.032
             st.usdt_basis_pct = 0.09
+            for key in ("global_ls_usdt", "top_ls_usdt", "usdt_basis_pct", "usdt_funding_pct"):
+                st.record_field(key, getattr(st, key), now, now)
 
         cur_min = int(now // 60)
         for m in range(cur_min - 239, cur_min + 1):
@@ -664,6 +787,11 @@ class TestBedtimeAndMorningReports(unittest.TestCase):
         self.assertGreaterEqual(rep["fragility_score"], 68.0)
         self.assertEqual(rep["risk_level"], "high")
         self.assertIn("高危", rep["badge"])
+        for idx in list(st.klines.bars["SPOT"])[::3]:
+            del st.klines.bars["SPOT"][idx]
+        partial = az.build_bedtime_checkup(st, self.db, self.cfg, now_ts=now)
+        self.assertGreaterEqual(partial["fragility_score"], 65)
+        self.assertEqual(partial["risk_level"], "insufficient")
 
     def test_morning_report_regimes(self) -> None:
         now = _ts_utc8(2026, 11, 25, 7, 0)
@@ -751,6 +879,9 @@ class TestScheduleSleepWindowAndDetector(unittest.TestCase):
         self.det.tick(t_day)
         self.assertEqual(self.det.window.total, 0.0)
 
+        for group in az.liquidation_feeds(self.det.cfg).values():
+            for feed in group:
+                self.det.state.feed_health.ready(feed, t_day - 60)
         # Density trigger in daytime: 8 distinct seconds, total $800k (>= 0.5 * $1.5M)
         for i in range(8):
             ts = t_day + i + 0.2
@@ -762,16 +893,229 @@ class TestScheduleSleepWindowAndDetector(unittest.TestCase):
     def test_daily_scheduler_fires_once_per_date(self) -> None:
         sched = bt.DailyScheduler(self.db)
         t_0105 = _ts_utc8(2026, 11, 25, 1, 5)
-        self.assertEqual(sched.check_due(self.det, t_0105), ["bedtime"])
-        # Second check same day does not re-fire
+        item = ("bedtime", "2026-11-25")
+        self.assertEqual(sched.check_due(self.det, t_0105), [item])
+        self.assertEqual(sched.check_due(self.det, t_0105 + 60), [item])
+        self.assertTrue(self.db.claim_report(*item))
+        self.assertFalse(self.db.claim_report(*item))
         self.assertEqual(sched.check_due(self.det, t_0105 + 60), [])
-        # Reloading scheduler from DB remembers it fired
+        sched.finish(*item, "sent", t_0105)
         sched2 = bt.DailyScheduler(self.db)
         self.assertEqual(sched2.check_due(self.det, t_0105 + 120), [])
+        self.assertEqual(self.db.get_settings()["scheduler.last_bedtime_date"], item[1])
 
         t_0702 = _ts_utc8(2026, 11, 25, 7, 2)
-        self.assertEqual(sched2.check_due(self.det, t_0702), ["morning"])
+        item = ("morning", item[1])
+        self.assertEqual(sched2.check_due(self.det, t_0702), [item])
+        self.assertTrue(self.db.claim_report(*item))
+        self.db.recover_report_deliveries()
         self.assertEqual(sched2.check_due(self.det, t_0702 + 60), [])
+        self.assertNotIn("scheduler.last_morning_date", self.db.get_settings())
+        self.assertIn("unknown", self.db.get_settings()["scheduler.delivery.morning"])
+
+
+class TestServiceReliability(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.db = db_mod.Database(":memory:")
+        self.addCleanup(self.db.close)
+        self.cfg = _make_cfg(":memory:")
+        self.cfg["schedule"]["sleep_window"] = "off"
+        self.state = col.MarketState()
+        self.det = az.BtcPulseDetector(self.cfg, self.db, self.state)
+        self.collector = col.MarketCollector(self.cfg, self.state)
+
+    async def test_report_waits_for_receipt_while_ticker_progresses(self):
+        scheduler = bt.DailyScheduler(self.db)
+        now = _ts_utc8(2026, 11, 25, 1, 5)
+        entered = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+        receipt = tg.Future()
+        queued = asyncio.Event()
+
+        def slow_report(*args):
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(5):
+                raise RuntimeError("timed out waiting for test ticker")
+            return "report"
+
+        def enqueue(text):
+            queued.set()
+            return receipt
+
+        advanced = asyncio.Event()
+        orig_tick = self.det.tick
+
+        def tick(ts):
+            orig_tick(ts)
+            advanced.set()
+
+        with mock.patch.object(scheduler, "_build_report", side_effect=slow_report), mock.patch.object(self.det, "tick", tick):
+            job = asyncio.create_task(scheduler.process_due(self.det, self.collector, mock.Mock(send=enqueue), now))
+            ticking = asyncio.create_task(bt.ticker(self.det, self.db, self.collector, 0))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                await asyncio.wait_for(advanced.wait(), 3)
+                self.assertFalse(job.done())
+                release.set()
+                await asyncio.wait_for(queued.wait(), 2)
+                self.assertNotIn("scheduler.last_bedtime_date", self.db.get_settings())
+                self.assertEqual(scheduler.check_due(self.det, now), [])
+                receipt.set_result("sent")
+                await job
+                self.assertEqual(self.db.get_settings()["scheduler.last_bedtime_date"], "2026-11-25")
+            finally:
+                release.set()
+                ticking.cancel()
+                job.cancel()
+                await asyncio.gather(ticking, job, return_exceptions=True)
+
+    async def test_disabled_queue_full_and_lost_report_ack(self):
+        scheduler = bt.DailyScheduler(self.db)
+        now = _ts_utc8(2026, 11, 25, 7, 1)
+        await scheduler.process_due(self.det, self.collector, None, now)
+        settings = self.db.get_settings()
+        self.assertTrue(settings["scheduler.delivery.morning"].endswith("disabled"))
+        self.assertNotIn("scheduler.last_morning_date", settings)
+        notifier = object.__new__(tg.TelegramNotifier)
+        notifier.q = tg.queue.Queue(maxsize=1)
+        notifier.q.put("occupied")
+        with mock.patch.object(scheduler, "_build_report", return_value="report"):
+            await scheduler.process_due(self.det, self.collector, notifier, now + 61)
+            self.assertTrue(self.db.get_settings()["scheduler.delivery.morning"].endswith("failed"))
+            reply = tg.Future()
+            reply.set_result("sent")
+            sender = mock.Mock()
+            sender.send.return_value = reply
+            with mock.patch.object(self.db, "set_settings", side_effect=OSError("commit failed")):
+                with self.assertRaises(OSError):
+                    await scheduler.process_due(self.det, self.collector, sender, now + 122)
+            self.db.recover_report_deliveries()
+            await scheduler.process_due(self.det, self.collector, sender, now + 183)
+            sender.send.assert_called_once()
+            self.assertTrue(self.db.get_settings()["scheduler.delivery.morning"].endswith("unknown"))
+            self.assertNotIn("scheduler.last_morning_date", self.db.get_settings())
+
+    async def test_supervise_normal_stop_and_unexpected_return(self):
+        stop = asyncio.Event()
+        task = asyncio.create_task(asyncio.sleep(0))
+        with self.assertRaisesRegex(RuntimeError, "unexpectedly"):
+            await bt.supervise([task], stop)
+        stop.set()
+        waiting = asyncio.create_task(asyncio.sleep(100))
+        try:
+            await bt.supervise([waiting], stop)
+        finally:
+            waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+
+    def test_close_commit_failure_rolls_back_and_retries_once(self):
+        now = 1700000040
+        notifications = []
+        self.det.notifier = mock.Mock(send=notifications.append)
+        self.det.on_liq(col.Liq(now, now, "BTCUSDT", "USDT", "LONG", 60000, 30, 1800000))
+        self.det.tick(now)
+        event = self.det.event
+        self.det.on_liq(col.Liq(now+1, now+1, "BTCUSDT", "USDT", "LONG", 60000, 1, 60000))
+        self.db.conn.execute("CREATE TEMP TRIGGER fail_close BEFORE INSERT ON event_trade_flow "
+                             "WHEN NEW.phase='after' BEGIN SELECT RAISE(ABORT, 'fault'); END")
+        self.det.tick(now + 90)
+        self.assertIs(self.det.event, event)
+        self.assertEqual(self.db.find_events(event.id)[0]["status"], "open")
+        self.assertEqual(len(self.db.get_timeline(event.id)), 1)
+        self.assertEqual(len(notifications), 1)
+        self.db.conn.execute("DROP TRIGGER fail_close")
+        self.det.tick(now + 91)
+        self.assertIsNone(self.det.event)
+        self.assertEqual(self.db.find_events(event.id)[0]["status"], "closed")
+        self.assertEqual(len(self.db.get_timeline(event.id)), 2)
+        self.assertEqual(len(notifications), 2)
+        self.assertEqual(len(self.db.pending_retests()), 1)
+        self.assertEqual(len(self.db.trade_flows(event.id)), 3)
+        self.db.finalize_event(event.to_row(), [("bad",)], [])
+        self.assertEqual(len(self.db.get_timeline(event.id)), 2)
+
+    def test_telegram_format_rejection_and_missing_confirmation(self):
+        notifier = object.__new__(tg.TelegramNotifier)
+        bad_format = urllib.error.HTTPError("https://example.invalid", 400, "Bad Request", {},
+                                            io.BytesIO(b'{"description":"cannot parse entities"}'))
+        with mock.patch.object(notifier, "_post", side_effect=[bad_format, True]) as post:
+            self.assertEqual(notifier.delivery_result("sample"), "sent")
+            self.assertEqual([c.args[1] for c in post.call_args_list], ["MarkdownV2", None])
+        with mock.patch.object(notifier, "_post", return_value=False) as post:
+            self.assertEqual(notifier.delivery_result("sample"), "unknown")
+            post.assert_called_once()
+
+    def test_retest_backfill_uses_only_original_interval(self):
+        start = 1700000040
+        spec = {"status": "pending", "start_ts": start, "deadline_ts": start + 120, "side": "SHORT",
+                "cluster_low": 60000, "cluster_high": 60020, "extreme": 60040}
+        self.db.upsert_metric_1m({"minute_ts": start, "usdt_high": 60020, "usdt_low": 60000, "usdt_close": 60000})
+        def bar(ts):
+            return [ts * 1000, "60000", "60080", "59990", "60010", 0, 0, 0, 0, 0, 0]
+        with mock.patch.object(self.collector.fapi, "get", return_value=[bar(start + 60), bar(start + 120)]) as get:
+            bars = self.collector.recover_retest_bars(self.db, spec)
+            self.assertEqual(get.call_args.args[1]["startTime"], (start + 60) * 1000)
+            self.assertEqual(sorted(b.minute_idx * 60 for b in bars), [start, start + 60])
+            result = az.evaluate_retest(spec, self.state, start + 3600, recovered=bars)
+            self.assertEqual(result["status"], "invalidated")
+            self.collector.recover_retest_bars(self.db, spec)
+            get.assert_called_once()
+            self.assertIsNone(self.state.klines.latest_bar("USDT"))
+
+    async def test_expired_gap_survives_restart_and_backfill_finishes_once(self):
+        now = 1700000040
+        self.det.on_liq(col.Liq(now, now, "BTCUSDT", "USDT", "LONG", 60000, 30, 1800000))
+        self.det.tick(now)
+        event_id = self.det.event.id
+        self.det.tick(now + 90)
+        restarted = az.BtcPulseDetector(self.cfg, self.db, self.state, collector=self.collector)
+        spec = restarted._retests[event_id][1]["retest"]
+        start, deadline = int(spec["start_ts"]), int(spec["deadline_ts"])
+        restarted.tick(deadline + 120)
+        self.assertEqual(len(self.db.pending_retests()), 1)
+        rows = [[t * 1000, 60000, 60005, 60000, 60000, 0, 0, 0, 0, 0, 0] for t in range(start, deadline, 60)]
+        done = asyncio.Event()
+        finish = restarted._finish_retest
+        def complete(*args):
+            finish(*args)
+            done.set()
+        with mock.patch.object(self.collector.fapi, "get", return_value=rows), mock.patch.object(restarted, "_finish_retest", complete):
+            job = asyncio.create_task(restarted.recover_retest_loop())
+            try:
+                await asyncio.wait_for(done.wait(), 2)
+            finally:
+                job.cancel()
+                await asyncio.gather(job, return_exceptions=True)
+        result = json.loads(self.db.find_events(event_id)[0]["analysis_json"])["retest"]
+        self.assertEqual((result["status"], result["result_ts"]), ("expired", deadline))
+        self.assertEqual(self.db.pending_retests(), [])
+
+    def test_entry_point_exits_nonzero_on_detection_fault(self):
+        code = """
+import asyncio, sys
+from unittest.mock import patch
+import btctrace as b
+from config import DEFAULTS
+cfg = {k: dict(v) for k, v in DEFAULTS.items()}
+cfg["safety"]["enable_singleton_lock"] = False
+cfg["storage"]["path"] = ":memory:"
+async def wait(*args, **kwargs):
+    await asyncio.Event().wait()
+C = b.MarketCollector
+with patch.object(b, "load_config", return_value=cfg), patch.object(b, "make_notifier", return_value=None), \\
+     patch.object(b, "make_command_poller", return_value=None), patch.object(C, "ws_stream_loop", wait), \\
+     patch.object(C, "ws_bybit_loop", wait), patch.object(C, "ws_okx_loop", wait), \\
+     patch.object(C, "warmup", return_value=dict(klines=0, oi_hours=0, ls_points=0, errors=[])), \\
+     patch.object(b.BtcPulseDetector, "tick", side_effect=RuntimeError("injected detection fault")):
+    cfg["schedule"].update(bedtime_report_time="off", morning_report_time="off")
+    b.main()
+"""
+        result = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", code], cwd=ROOT,
+                                capture_output=True, encoding="utf-8", timeout=12)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("injected detection fault", result.stderr)
+        self.assertIn("shutdown complete", result.stderr)
 
 
 class TestTelegramCommandsAndHygiene(unittest.TestCase):
@@ -901,12 +1245,12 @@ class TestTelegramCommandsAndHygiene(unittest.TestCase):
             self.assertEqual(loaded["schedule"]["bedtime_report_time"], "01:00")
             self.assertEqual(loaded["schedule"]["morning_report_time"], "07:00")
 
-    def test_telegram_deliver_retries_429_after_timeouts(self) -> None:
+    def test_telegram_read_timeout_is_unknown_and_explicit_429_retries(self) -> None:
         notifier = tg.TelegramNotifier("123:ABC", "456", timeout=20.0)
         try:
             class _OkResp:
                 def read(self) -> bytes:
-                    return b'{"ok":true}'
+                    return b'{"ok":true,"result":{"message_id":42}}'
                 def __enter__(self):
                     return self
                 def __exit__(self, *args):
@@ -919,7 +1263,7 @@ class TestTelegramCommandsAndHygiene(unittest.TestCase):
                 {},
                 io.BytesIO(json.dumps({"ok": False, "parameters": {"retry_after": 32}}).encode("utf-8")),
             )
-            calls = [TimeoutError("read timed out"), TimeoutError("read timed out"), err_429, _OkResp()]
+            calls = [TimeoutError("read timed out"), err_429, _OkResp()]
             sleeps: list[float] = []
 
             def fake_urlopen(req, timeout=20.0):
@@ -931,10 +1275,12 @@ class TestTelegramCommandsAndHygiene(unittest.TestCase):
 
             with mock.patch("telegram_bot.urllib.request.urlopen", side_effect=fake_urlopen):
                 with mock.patch("telegram_bot.time.sleep", side_effect=lambda s: sleeps.append(s)):
-                    ok = notifier.deliver("hello")
+                    self.assertEqual(notifier.delivery_result("uncertain"), "unknown")
+                    self.assertEqual(len(calls), 2)
+                    ok = notifier.deliver("explicit rejection")
 
             self.assertTrue(ok)
-            self.assertEqual(sleeps, [1, 2, 33.0])
+            self.assertEqual(sleeps, [33.0])
         finally:
             notifier.close(1.0)
 

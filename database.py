@@ -253,6 +253,10 @@ class Database:
             self.conn.executemany(_METRIC_UPSERT_SQL, norm)
 
     def upsert_event(self, row: dict) -> None:
+        with self._lock, self.conn:
+            self._write_event(row)
+
+    def _write_event(self, row: dict) -> None:
         cols = list(row)
         sql = (
             f"INSERT INTO events({','.join(cols)}) "
@@ -260,23 +264,33 @@ class Database:
             f"ON CONFLICT(id) DO UPDATE SET "
             f"{','.join(f'{c}=excluded.{c}' for c in cols if c != 'id')}"
         )
-        with self._lock, self.conn:
-            self.conn.execute(sql, row)
+        self.conn.execute(sql, row)
 
     def add_timeline(self, rows: Iterable[Sequence]) -> None:
-        """rows: (event_id, ts, symbol, market, side, price, qty_btc, notional_usd[, exchange[, arrival]])"""
+        with self._lock, self.conn:
+            self._write_timeline(rows)
+
+    def _write_timeline(self, rows: Iterable[Sequence]) -> None:
         norm = [
             tuple(r) if len(r) >= 10 else (*r, None) if len(r) == 9 else (*r, "binance", None)
             for r in rows
         ]
         if not norm:
             return
+        self.conn.executemany(
+            "INSERT INTO event_timeline(event_id, ts, symbol, market, side, price, qty_btc, notional_usd, exchange, arrival) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)", norm)
+
+    def finalize_event(self, row: dict, timeline: list, flows: list) -> None:
         with self._lock, self.conn:
+            previous = self.conn.execute("SELECT status FROM events WHERE id=?", (row["id"],)).fetchone()
+            if previous and previous["status"] == row["status"]:
+                return
+            self._write_event(row)
+            self._write_timeline(timeline)
             self.conn.executemany(
-                "INSERT INTO event_timeline(event_id, ts, symbol, market, side, price, qty_btc, notional_usd, exchange, arrival) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                norm,
-            )
+                "INSERT INTO event_trade_flow(event_id,phase,anchor_ts,summary_json) VALUES(?,?,?,?) "
+                "ON CONFLICT(event_id,phase) DO UPDATE SET summary_json=excluded.summary_json", flows)
 
     # ----------------------------------------------------------- maintenance
     def recover_open_events(self) -> int:
@@ -400,6 +414,28 @@ class Database:
             ).fetchall()
 
     # --------------------------------------------------------------- settings
+    def claim_report(self, slot: str, date: str) -> bool:
+        key = f"scheduler.delivery.{slot}"
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO settings(key,value,updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at "
+                "WHERE settings.value NOT IN (?,?,?)",
+                (key, f"{date} sending", time.time(), f"{date} sending", f"{date} unknown", f"{date} sent"))
+            return cur.rowcount == 1
+
+    def reset_report_slot(self, slot: str) -> None:
+        with self._lock, self.conn:
+            self.conn.execute("DELETE FROM settings WHERE key=? OR (key=? AND value LIKE '% sent')",
+                              (f"scheduler.last_{slot}_date", f"scheduler.delivery.{slot}"))
+
+    def recover_report_deliveries(self) -> None:
+        with self._lock, self.conn:
+            self.conn.execute(
+                "UPDATE settings SET value=replace(value,' sending',' unknown'), updated_at=? "
+                "WHERE key IN ('scheduler.delivery.bedtime','scheduler.delivery.morning') AND value LIKE '% sending'",
+                (time.time(),))
+
     def get_settings(self, prefix: str = "") -> dict[str, str]:
         with self._lock:
             if prefix:

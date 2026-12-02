@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+from collections import deque
 import argparse
 import asyncio
 import json
@@ -115,14 +116,7 @@ def _release_singleton_lock(f) -> None:
 class DailyScheduler:
     def __init__(self, db: Database) -> None:
         self.db = db
-        saved = db.get_settings(prefix="scheduler.")
-        self.last_bedtime_date = saved.get("scheduler.last_bedtime_date", "")
-        self.last_morning_date = saved.get("scheduler.last_morning_date", "")
-
-    def _refresh_markers(self) -> None:
-        saved = self.db.get_settings(prefix="scheduler.")
-        self.last_bedtime_date = saved.get("scheduler.last_bedtime_date", "")
-        self.last_morning_date = saved.get("scheduler.last_morning_date", "")
+        self.retry_at: dict[tuple[str, str], float] = {}
 
     @staticmethod
     def _due_slot_date(now_ts: float, hhmm_str: str, tz_offset: float, last_date: str) -> str | None:
@@ -145,24 +139,63 @@ class DailyScheduler:
             return None
         return slot_date
 
-    def check_due(self, det: BtcPulseDetector, now_ts: float | None = None) -> list[str]:
+    def check_due(self, det: BtcPulseDetector, now_ts: float | None = None) -> list[tuple[str, str]]:
         now = time.time() if now_ts is None else now_ts
-        self._refresh_markers()
-        due: list[str] = []
-
-        bed_date = self._due_slot_date(now, det.bedtime_time, det.tz_offset, self.last_bedtime_date)
-        if bed_date is not None:
-            self.last_bedtime_date = bed_date
-            self.db.set_settings({"scheduler.last_bedtime_date": bed_date})
-            due.append("bedtime")
-
-        morn_date = self._due_slot_date(now, det.morning_time, det.tz_offset, self.last_morning_date)
-        if morn_date is not None:
-            self.last_morning_date = morn_date
-            self.db.set_settings({"scheduler.last_morning_date": morn_date})
-            due.append("morning")
-
+        saved = self.db.get_settings(prefix="scheduler.")
+        due = []
+        for slot, clock in (("bedtime", det.bedtime_time), ("morning", det.morning_time)):
+            date = self._due_slot_date(now, clock, det.tz_offset, saved.get(f"scheduler.last_{slot}_date", ""))
+            if date is None or now < self.retry_at.get((slot, date), 0):
+                continue
+            state = saved.get(f"scheduler.delivery.{slot}")
+            if state not in (f"{date} sending", f"{date} unknown", f"{date} sent"):
+                due.append((slot, date))
         return due
+
+    def finish(self, slot: str, date: str, outcome: str, now: float) -> None:
+        items = {f"scheduler.delivery.{slot}": f"{date} {outcome}"}
+        if outcome == "sent":
+            items[f"scheduler.last_{slot}_date"] = date
+        self.db.set_settings(items)
+        self.retry_at = {k: v for k, v in self.retry_at.items() if v > now}
+        if outcome in ("failed", "disabled"):
+            self.retry_at[(slot, date)] = now + 60
+
+    def _build_report(self, det, collector, slot):
+        collector.poll_fast(5.0)
+        collector.poll_ls()
+        ts = time.time()
+        if slot == "bedtime":
+            report = build_bedtime_checkup(det.state, self.db, det.cfg, now_ts=ts)
+            return msg_bedtime_checkup(report, tz_offset_hours=det.tz_offset, is_auto=True)
+        report = build_morning_report(det.state, self.db, det.cfg, hours=det.lookback_hours, now_ts=ts)
+        return msg_morning_report(report, tz_offset_hours=det.tz_offset, is_auto=True)
+
+    async def process_due(self, det, collector, notifier, now: float) -> None:
+        for slot, date in self.check_due(det, now):
+            if notifier is None:
+                self.finish(slot, date, "disabled", now)
+                continue
+            try:
+                text = await asyncio.to_thread(self._build_report, det, collector, slot)
+            except Exception:
+                log.exception("could not build %s report", slot)
+                self.finish(slot, date, "failed", now)
+                continue
+            if not self.db.claim_report(slot, date):
+                continue
+            # A crash after this claim leaves an uncertain delivery, never a sent marker.
+            outcome = await asyncio.wrap_future(notifier.send(text))
+            self.finish(slot, date, outcome, now)
+            log.info("scheduled %s report %s: %s", slot, date, outcome)
+
+    async def poll(self, det, collector, notifier) -> None:
+        while True:
+            try:
+                await self.process_due(det, collector, notifier, time.time())
+            except Exception:
+                log.exception("scheduled report cycle failed")
+            await asyncio.sleep(15)
 
 
 # --------------------------------------------------------------------------
@@ -216,6 +249,8 @@ def _seed_simulation_state(state: MarketState, now: float) -> None:
         state.global_ls_usdt = 0.92
         state.top_ls_usdt = 1.65
 
+    for field in ("global_ls_usdt", "top_ls_usdt", "bybit_funding_pct", "okx_funding_pct"):
+        state.record_field(field, getattr(state, field), now, now)
     premium = state.record_cb_premium(now, 60_208.0, 60_180.0)
     state.record_quotes(now, {"usdt_basis_pct": state.usdt_basis_pct,
                               "usdt_funding_pct": state.usdt_funding_pct,
@@ -272,70 +307,71 @@ async def ticker(
     det: BtcPulseDetector,
     db: Database,
     collector: MarketCollector,
-    scheduler: DailyScheduler,
-    notifier,
     retention_days: float,
-    simulate: bool,
 ) -> None:
     last_purge = 0.0
     last_beat = time.time()
-    last_sched = 0.0
-    loop = asyncio.get_running_loop()
+    previous_tick = time.monotonic()
+    intervals = deque(maxlen=300)
+    durations = deque(maxlen=300)
 
     while True:
         await asyncio.sleep(1.0)
         now = time.time()
+        started = time.monotonic()
+        intervals.append(started - previous_tick)
+        previous_tick = started
         det.tick(now)
-
-        if not simulate and now - last_sched >= 15.0:
-            last_sched = now
-            due = scheduler.check_due(det, now)
-            if due:
-                try:
-                    await loop.run_in_executor(None, collector.poll_fast, 5.0)
-                    await loop.run_in_executor(None, collector.poll_ls)
-                except Exception:
-                    log.debug("scheduled pre-report poll failed")
-                report_ts = time.time()
-                for slot in due:
-                    if slot == "bedtime":
-                        rep = build_bedtime_checkup(det.state, db, det.cfg, now_ts=report_ts)
-                        txt = msg_bedtime_checkup(rep, tz_offset_hours=det.tz_offset, is_auto=True)
-                        log.info("🌙 sending scheduled bedtime checkup (score=%.1f)", rep["fragility_score"])
-                        if notifier:
-                            notifier.send(txt)
-                    elif slot == "morning":
-                        rep = build_morning_report(det.state, db, det.cfg, hours=det.lookback_hours, now_ts=report_ts)
-                        txt = msg_morning_report(rep, tz_offset_hours=det.tz_offset, is_auto=True)
-                        log.info("☀️ sending scheduled morning report (regime=%s)", rep["regime"])
-                        if notifier:
-                            notifier.send(txt)
+        durations.append(time.monotonic() - started)
 
         if now - last_beat >= 60:
             last_beat = now
             pstats = get_process_stats()
             saf = collector.safety_summary(now)
-            oi_disp = det.state.oi_global_btc if det.state.oi_global_btc is not None else (det.state.oi_total_btc or 0.0)
+            view = det.state.oi_view(now)
+            oi = view["total"]
+            premium = det.state.quotes_at(now).get("coinbase_premium_pct")
+            timing = []
+            for samples in (intervals, durations):
+                ordered = sorted(samples)
+                timing.extend(ordered[math.ceil(p * len(ordered)) - 1] for p in (0.95, 0.99))
             log.info(
-                "heartbeat: liqs=%d  excluded=%s  window=%s (%ds active)  oi=%.0f BTC  cb=%.3f%%  safety=%s(trips=%d)  cpu=%.1f%%  mem=%.1fMB  event=%s",
+                "heartbeat: liqs=%d  excluded=%s  window=%s (%ds active)  oi=%s (%d legs) cb=%s  safety=%s(trips=%d)  cpu=%.1f%%  mem=%.1fMB  event=%s",
                 det.msg_count,
                 ",".join(f"{exchange}/{issue}:{count}" for (exchange, issue), count in sorted(det.rejected_liqs.items())) or "0",
                 fmt_usd(det.window.total),
                 det.window.active_seconds,
-                oi_disp,
-                det.state.coinbase_premium_pct or 0.0,
+                f"{oi:.0f} BTC" if oi is not None else "missing",
+                len(view["legs"]), f"{premium:.3f}%" if premium is not None else "missing",
                 saf["status"],
                 saf["total_trips"],
                 pstats["cpu_pct"] or 0.0,
                 pstats["rss_mb"] or 0.0,
                 det.event.id if det.event else "-",
             )
+            log.info("tick interval p95/p99=%.3f/%.3fs duration=%.3f/%.3fs pending_rows=%d "
+                     "flush=%.3fs poll_fast=%.3fs okx_parse=%s", *timing, len(det.pending_liqs),
+                     det.last_flush_seconds, collector.last_fast_seconds, dict(det.state.okx_parse_issues))
         if now - last_purge >= 3600:
             last_purge = now
             try:
                 db.purge(retention_days)
             except Exception:
                 log.exception("purge failed")
+
+
+async def supervise(tasks: list[asyncio.Task], stop: asyncio.Event) -> None:
+    stopping = asyncio.create_task(stop.wait())
+    try:
+        done, _ = await asyncio.wait([stopping, *tasks], return_when=asyncio.FIRST_COMPLETED)
+        for task in tasks:
+            if task in done:
+                task.result()  # Propagate the original failure to the process entry point.
+                if not stop.is_set():
+                    raise RuntimeError(f"service task returned unexpectedly: {task.get_coro().__qualname__}")
+    finally:
+        stopping.cancel()
+        await asyncio.gather(stopping, return_exceptions=True)
 
 
 async def run(cfg: dict, simulate: bool) -> None:
@@ -374,9 +410,10 @@ async def run(cfg: dict, simulate: bool) -> None:
         loop = asyncio.get_running_loop()
         log.info("warming up multi-exchange 1m klines, 7d OI (Binance/Bybit/OKX), Coinbase premium, and L/S ratios...")
         warmup_summary = await loop.run_in_executor(None, collector.warmup, db, 8)
-        oi_disp = state.oi_global_btc if state.oi_global_btc is not None else (state.oi_total_btc or 0.0)
+        total = state.oi_view(time.time())["total"]
+        oi_disp = f"{total:.0f} BTC" if total is not None else "missing"
         log.info(
-            "warmup complete: %d kline bars, %d OI hours, %d CB points, %d L/S points, global_oi=%.0f BTC (errors=%d)",
+            "warmup complete: %d kline bars, %d OI hours, %d CB points, %d L/S points, global_oi=%s (errors=%d)",
             warmup_summary["klines"],
             warmup_summary["oi_hours"],
             warmup_summary.get("cb_points", 0),
@@ -387,6 +424,7 @@ async def run(cfg: dict, simulate: bool) -> None:
         if warmup_summary["errors"]:
             log.warning("warmup partial errors: %s", "; ".join(warmup_summary["errors"][:4]))
 
+    db.recover_report_deliveries()
     scheduler = DailyScheduler(db)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -469,10 +507,7 @@ async def run(cfg: dict, simulate: bool) -> None:
                 det,
                 db,
                 collector,
-                scheduler,
-                notifier,
                 float(cfg["storage"]["retention_days"]),
-                simulate,
             )
         )
     ]
@@ -525,19 +560,26 @@ async def run(cfg: dict, simulate: bool) -> None:
                     collector.ws_stream_loop(name, src[url_key], venue, det.on_liq)
                 ))
         tasks.append(asyncio.create_task(collector.rest_poll_loop(db)))
+        tasks.append(asyncio.create_task(scheduler.poll(det, collector, notifier)))
+        tasks.append(asyncio.create_task(det.recover_retest_loop()))
 
     try:
-        await stop.wait()
+        await supervise(tasks, stop)
     finally:
+        stop.set()
         if poller:
             poller.close()
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        det.shutdown()
-        if notifier:
-            notifier.close()
-        db.close()
+        # A cancelled report await can leave its synchronous DB reader running.
+        await loop.shutdown_default_executor()
+        try:
+            det.shutdown()
+        finally:
+            if notifier:
+                notifier.close()
+            db.close()
         log.info("shutdown complete")
 
 

@@ -45,12 +45,12 @@ safety:
   enable_singleton_lock: true       # 单实例文件锁，防止误开多个 btctrace 叠加请求
 
 detection:
-  window_seconds: 60                # 按交易所事件时间滚动；晚到超过此秒数的强平仅留作排查
+  window_seconds: 60                # 按交易所事件时间滚动；晚到超窗的有效记录仍用于事后历史统计
   min_total_usd: 1_500_000          # 日间三所合并（BN+BB+OKX）60s 最小强平触发金额
   night_multiplier: 3.0             # 睡眠时段门槛倍率（默认 01:30-07:00 为 $4.5M）
   min_active_seconds: 8             # 脉冲密度触发：视窗内至少 N 个不同秒出现强平（且金额>=0.5x阈值），0=关闭
   baseline_minutes: 60              # 基线回看分钟数
-  min_baseline_minutes: 10          # 启动暖机期分钟数
+  min_baseline_minutes: 10          # 倍数基线所需完整在线分钟数
   baseline_multiplier: 4.0          # 视窗强平额须达基线同长度均值的倍率（0=关闭）
   end_ratio: 0.4                    # 视窗降到有效阈值 * end_ratio 以下开始计算平息
   quiet_seconds: 25                 # 连续平息多少秒后结束事件

@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import heapq
 import json
 import logging
@@ -20,7 +21,7 @@ import time
 from collections import Counter, deque
 from typing import Sequence
 
-from collector import Liq, MarketCollector, MarketState, liquidation_time_issue
+from collector import LIQUIDATION_CLOCK_SKEW_SECONDS, Liq, MarketCollector, MarketState, liquidation_time_issue
 from config import (
     PARAM_SPEC_MAP,
     fmt_net_usd,
@@ -152,9 +153,8 @@ def evaluate_exhaustion(
         basis_pct = quotes.get("coinm_basis_pct")
     usdt_funding = quotes.get("usdt_funding_pct")
     cb_prem = quotes.get("coinbase_premium_pct")
-    with state._lock:
-        global_ls = state.global_ls_usdt
-        top_ls = state.top_ls_usdt
+    global_ls = quotes.get("global_ls_usdt")
+    top_ls = quotes.get("top_ls_usdt")
 
     started_at = float(event_summary.get("oi_anchor_at") or event_summary.get("started_at") or now)
     oi = state.compare_contract_oi(started_at - 15 * 60, now)
@@ -461,6 +461,8 @@ def build_magnet_bands(
         return empty
 
     rows = _historical_liquidations(db, cfg, start_ts, cutoff_end)
+    if end_ts is not None:
+        rows = [row for row in rows if row["arrival"] is not None]
     bands = compute_magnet_bands(
         rows,
         price_now,
@@ -476,10 +478,20 @@ def build_magnet_bands(
 
 
 def _historical_liquidations(db: Database, cfg: dict, start: float, end: float) -> list:
-    max_age = float(cfg.get("detection", {}).get("window_seconds", 60))
-    return [row for row in db.get_liquidations_range(start, end)
-            if row["arrival"] is None or (row["arrival"] <= end
-                and not liquidation_time_issue(row["ts"], row["arrival"], max_age))]
+    return [
+        row for row in db.get_liquidations_range(start, end)
+        if isinstance(row["ts"], (int, float)) and math.isfinite(row["ts"]) and row["ts"] > 0
+        and row["side"] in ("LONG", "SHORT")
+        and all(isinstance(row[k], (int, float)) and math.isfinite(row[k]) and row[k] > 0
+                for k in ("price", "qty_btc", "notional_usd"))
+        and (row["exchange"] != "okx" or (
+            (row["symbol"], row["market"]) in {("BTC-USD-SWAP", "COINM"),
+                                                ("BTC-USDT-SWAP", "USDT"), ("BTC-USDC-SWAP", "USDC")}
+            and math.isclose(row["price"] * row["qty_btc"], row["notional_usd"], rel_tol=1e-8)))
+        and (row["arrival"] is None or (isinstance(row["arrival"], (int, float))
+            and 0 < row["arrival"] <= end and row["ts"] - row["arrival"] <= LIQUIDATION_CLOCK_SKEW_SECONDS
+        ))
+    ]
 
 
 # --------------------------------------------------------------------------
@@ -695,7 +707,7 @@ def _open_analysis_snapshot(analysis: dict) -> dict:
     return {k: analysis.get(k) for k in keys if k in analysis}
 
 
-def evaluate_retest(retest: dict, state: MarketState, now: float) -> dict | None:
+def evaluate_retest(retest: dict, state: MarketState, now: float, *, recovered=()) -> dict | None:
     """Follow a bounce and retest on consecutive, closed Binance BTCUSDT bars."""
     start, deadline = retest["start_ts"], retest["deadline_ts"]
     sign = 1 if retest["side"] == "LONG" else -1
@@ -706,6 +718,11 @@ def evaluate_retest(retest: dict, state: MarketState, now: float) -> dict | None
     bounced_at = None
     result = dict(retest)
     bars = state.klines.closed_bars("USDT", start, min(now, deadline), as_of=now)
+    if recovered:
+        merged = {b.minute_idx: b for b in recovered
+                  if b.closed and start <= b.minute_idx * 60 and (b.minute_idx + 1) * 60 <= min(deadline, now)}
+        merged.update((b.minute_idx, b) for b in bars)
+        bars = [merged[i] for i in sorted(merged)]
     observed = []
     for index, bar in enumerate(bars, start=int(start // 60)):
         if bar.minute_idx != index:
@@ -728,9 +745,9 @@ def evaluate_retest(retest: dict, state: MarketState, now: float) -> dict | None
             result.update(status="expired", result_ts=deadline)
 
     if result["status"] == "pending":
-        if now < deadline + 15:
-            return None
-        result.update(status="insufficient", result_ts=deadline)
+        # A late bar may complete the original interval even after a restart.
+        return None
+    result.pop("missing_minutes", None)
     result.update(bounced_at=bounced_at, bars=observed)
     return result
 
@@ -811,8 +828,10 @@ def enrich_pulse_analysis(
             comparable_open = {**open_snapshot, "oi_change_pct": None}
             open_markets = {(m["exchange"], m["symbol"]): m for m in open_oi["markets"]}
             common = [(open_markets[key], m) for m in close_oi["markets"]
-                      if (key := (m["exchange"], m["symbol"])) in open_markets]
-            if common and open_oi["start_ts"] == close_oi["start_ts"]:
+                      if (key := (m["exchange"], m["symbol"])) in open_markets
+                      and open_markets[key]["unit"] == m["unit"]
+                      and open_markets[key]["start_received_at"] == m["start_received_at"]]
+            if common:
                 base = sum(open_market["start_btc"] for open_market, _ in common)
                 comparable_open["oi_change_pct"] = (
                     sum(m["end_btc"] for m, _ in common) / base - 1.0
@@ -911,25 +930,20 @@ def build_bedtime_checkup(
 
     agg_4h = _aggregate_window_metrics(state, db, now - 4 * 3600, now)
     with state._lock:
-        cur_oi = state.oi_global_btc if state.oi_global_btc is not None else (state.oi_total_btc or agg_4h["oi_end_btc"])
+        view = state.oi_view(now)
+        cur_oi = view["total"]
         oi_pct_7d = state.oi_7d_percentile(now_ts=now)
-        oi_bn = state.oi_binance_btc
-        oi_bb = state.oi_bybit_btc
-        oi_ox = state.oi_okx_btc
-        oi_usdt = state.oi_usdt_btc
-        oi_usdc = state.oi_usdc_btc
-        oi_coinm = state.oi_coinm_btc
-        usdt_basis = state.usdt_basis_pct
-        coinm_basis = state.coinm_basis_pct
-        usdt_funding = state.usdt_funding_pct
-        coinm_funding = state.coinm_funding_pct
-        bybit_funding = state.bybit_funding_pct
-        okx_funding = state.okx_funding_pct
-        cb_prem_now = state.quotes_at(now).get("coinbase_premium_pct")
+        oi_bn, oi_bb, oi_ox = view["binance"], view["bybit"], view["okx"]
+        oi_usdt, oi_usdc, oi_coinm = (view["legs"].get(("binance", symbol))
+                                      for symbol in ("BTCUSDT", "BTCUSDC", "BTCUSD_PERP"))
+        quotes = state.quotes_at(now)
+        usdt_basis, coinm_basis = quotes.get("usdt_basis_pct"), quotes.get("coinm_basis_pct")
+        usdt_funding, coinm_funding = quotes.get("usdt_funding_pct"), quotes.get("coinm_funding_pct")
+        bybit_funding, okx_funding = quotes.get("bybit_funding_pct"), quotes.get("okx_funding_pct")
+        cb_prem_now = quotes.get("coinbase_premium_pct")
         cb_price = state.coinbase_price
-        global_ls = state.global_ls_usdt
-        top_ls = state.top_ls_usdt
-        top_ls_coinm = state.top_ls_coinm
+        global_ls, top_ls = quotes.get("global_ls_usdt"), quotes.get("top_ls_usdt")
+        top_ls_coinm = quotes.get("top_ls_coinm")
         price_now = state.current_price() or agg_4h.get("price_close")
 
     cb_prem_4h = agg_4h.get("cb_prem_avg")
@@ -1055,11 +1069,17 @@ def build_bedtime_checkup(
             "👉 行动建议：可按计划休息，留仓仍需带好夜间防插针止损。"
         )
 
-    if min(agg_4h["spot_coverage"], agg_4h["perp_coverage"]) < 0.8 or oi_4h_pct is None:
-        risk_factors.append("4h 行情覆盖不足或 ΔOI 不可比")
-        if risk_level != "high":
-            risk_level, badge = "insufficient", "⚪ 数据不足 · 风险待定"
-            advice = "当前分数仅反映已有样本。"
+    missing = []
+    if min(agg_4h["spot_coverage"], agg_4h["perp_coverage"]) < 0.8:
+        missing.append("4h 行情覆盖不足")
+    if oi_4h_pct is None:
+        missing.append("ΔOI 不可比")
+    if global_ls is None or not fr_vals or (usdt_basis is None and coinm_basis is None):
+        missing.append("多空比、费率或基差缺少有效样本")
+    if missing:
+        risk_factors.extend(missing)
+        risk_level, badge = "insufficient", "⚪ 数据不足 · 风险待定"
+        advice = "当前分数仅反映已有样本。"
     if not risk_factors:
         risk_factors.append("各维度指标暂时均衡，未见明显极端拥挤或背离")
 
@@ -1182,11 +1202,10 @@ def build_morning_report(
 
     with state._lock:
         price_now = state.current_price() or agg.get("price_close")
-        basis_now = state.usdt_basis_pct
-        funding_now = state.usdt_funding_pct
-        cb_prem_now = state.quotes_at(now).get("coinbase_premium_pct")
-        global_ls = state.global_ls_usdt
-        top_ls = state.top_ls_usdt
+        quotes = state.quotes_at(now)
+        basis_now, funding_now = quotes.get("usdt_basis_pct"), quotes.get("usdt_funding_pct")
+        cb_prem_now = quotes.get("coinbase_premium_pct")
+        global_ls, top_ls = quotes.get("global_ls_usdt"), quotes.get("top_ls_usdt")
 
     min_night_liq = max(1_000_000.0, float(det_cfg.get("min_total_usd", 1_500_000)))
     cb_ref = cb_prem_avg if cb_prem_avg is not None else cb_prem_now
@@ -1404,10 +1423,15 @@ class Baseline:
         if not self.buckets:
             self.sum = 0.0
 
-    def avg_per_minute(self, now: float, window_s: float, min_minutes: int) -> float | None:
+    def avg_per_minute(self, now: float, window_s: float, min_minutes: int,
+                       complete: set[int] | None = None) -> float | None:
         cur = int(now // 60)
         self._prune(cur)
         cutoff = cur - math.ceil(window_s / 60)
+        if complete is not None:
+            if len(complete) < max(1, min_minutes):
+                return None
+            return sum(usd for idx, usd in self.buckets if idx in complete) / len(complete)
         recent = 0.0
         for idx, usd in reversed(self.buckets):
             if idx < cutoff:
@@ -1622,6 +1646,11 @@ class BtcPulseDetector:
         self.baseline = Baseline(self.base_min)
         self._venue_baselines = {venue.lower(): Baseline(self.base_min) for venue in liquidation_feeds(cfg)}
         self.event: Event | None = None
+        self._closing: tuple[str, float] | None = None
+        self._close_failures = 0
+        self._flush_failures = 0
+        self.last_flush_seconds = 0.0
+        self.last_tick: float | None = None
         self.pending_liqs: list[tuple] = []
         self.msg_count = 0
         self.rejected_liqs: Counter[tuple[str, str]] = Counter()
@@ -1726,9 +1755,9 @@ class BtcPulseDetector:
             self.overrides.update(validated.keys())
             # 若动态调整了 01:00 / 07:00 推送时间，清掉今日已发标记以便新时间当天生效
             if "bedtime_report_time" in validated:
-                self.db.delete_settings(keys=["scheduler.last_bedtime_date"])
+                self.db.reset_report_slot("bedtime")
             if "morning_report_time" in validated:
-                self.db.delete_settings(keys=["scheduler.last_morning_date"])
+                self.db.reset_report_slot("morning")
         return changes
 
     def reset_params(
@@ -1789,14 +1818,16 @@ class BtcPulseDetector:
         self.baseline.add(liq.arrival, liq.notional_usd)
         if liq.exchange in self._venue_baselines:
             self._venue_baselines[liq.exchange].add(liq.arrival, liq.notional_usd)
-        if self.event:
+        if self.event and self._closing is None:
             self.event.add(liq)
 
     def tick(self, now: float) -> None:
         self.window.expire(now)
         w = self.window
         ev = self.event
-        if ev is None:
+        if self._closing is not None:
+            self._close(*self._closing)
+        elif ev is None:
             reason = self._should_trigger(now)
             if reason is not None:
                 self._open(now, reason)
@@ -1816,15 +1847,32 @@ class BtcPulseDetector:
         if self._retests and int(now // 5) != self._retest_check_bucket:
             self._retest_check_bucket = int(now // 5)
             self._check_retests(now)
+        self.last_tick = now
+
+    def baseline_evidence(self, now: float, venue: str | None = None):
+        tracked = liquidation_feeds(self.cfg)
+        feeds = tracked[venue] if venue else [feed for group in tracked.values() for feed in group]
+        baseline = self._venue_baselines[venue.lower()] if venue else self.baseline
+        current = int(now // 60)
+        first = max(baseline.start_idx, current - baseline.minutes)
+        stop = current - math.ceil(self.window_s / 60)
+        health = self.state.feed_health
+        complete = health.complete_minutes(feeds, first, stop, now)
+        span = max(0, stop - first)
+        adequate = health.window_healthy(feeds, now - self.window_s, now)
+        if span and len(complete) < span * 0.8:
+            adequate = False
+        avg = baseline.avg_per_minute(now, self.window_s, self.min_base_min, complete)
+        return adequate, avg
 
     def _should_trigger(self, now: float) -> str | None:
         w = self.window
         eff_min, _ = self.effective_min_usd(now)
-        base = (
-            None
-            if self.mult <= 0
-            else self.baseline.avg_per_minute(now, self.window_s, self.min_base_min)
-        )
+        if w.total < 0.5 * eff_min:
+            return None
+        adequate, base = self.baseline_evidence(now)
+        if not adequate:
+            return "notional" if w.total >= eff_min else None
         base_win = (base * (self.window_s / 60.0)) if base is not None else 0.0
 
         if w.total >= eff_min:
@@ -1899,11 +1947,11 @@ class BtcPulseDetector:
         intensity = {}
         for venue, feed_ids in tracked.items():
             key = venue.lower()
-            avg = self._venue_baselines[key].avg_per_minute(now, self.window_s, self.min_base_min)
+            healthy, avg = self.baseline_evidence(now, venue)
             usd = getattr(w, key)
             covered = min(coverage.get(feed, 0.0) for feed in feed_ids)
             intensity[venue] = {"window_usd": usd, "coverage": covered,
-                                "ratio": usd / (avg * self.window_s / 60) if avg and covered >= 0.8 else None}
+                                "ratio": usd / (avg * self.window_s / 60) if healthy and avg and covered >= 0.8 else None}
         ev.analysis["venue_intensity"] = intensity
         ev.open_snapshot["venue_intensity"] = intensity
         self.db.upsert_event(ev.to_row())
@@ -1941,28 +1989,36 @@ class BtcPulseDetector:
         ev = self.event
         if ev is None:
             return
-        ev.status = status
-        self.event = None
         end_ts = time.time() if now is None else now
+        self._closing = (status, end_ts)
+        ev.status = status
         ev.closed_at = end_ts
         try:
-            if ev.pending:
-                self.db.add_timeline(ev.pending)
-                ev.pending.clear()
             ev.cluster = compute_price_cluster(ev.liqs, self.cluster_bin_usd)
             self._apply_pulse_analysis(ev, phase="close", now_ts=end_ts)
             if status == "closed":
                 self._start_retest(ev, end_ts)
-            self.db.upsert_event(ev.to_row())
-            if (ev.analysis.get("retest") or {}).get("status") == "pending":
-                self._retests[ev.id] = (ev.is_night_mode, ev.analysis)
+            flows = []
             if self._trade_enabled and status == "closed":
-                self._save_flow(ev.id, "close", math.floor(end_ts) - 1)
-                anchor = math.ceil(end_ts)
-                self.db.save_trade_flow(ev.id, "after", anchor, None)
-                self._trade_after[ev.id] = anchor
+                anchor = math.floor(end_ts) - 1
+                summary = trade_windows(self.state.trade_tapes, anchor, after=False)
+                flows = [(ev.id, "close", anchor, json.dumps(summary)),
+                         (ev.id, "after", math.ceil(end_ts), None)]
+            self.db.finalize_event(ev.to_row(), ev.pending, flows)
         except Exception:
-            log.exception("failed to finalize event %s", ev.id)
+            self._close_failures += 1
+            log.exception("failed to finalize event %s (attempt %d)", ev.id, self._close_failures)
+            if self._close_failures >= 3:
+                raise
+            return
+
+        ev.pending.clear()
+        self._closing = self.event = None
+        self._close_failures = 0
+        if (ev.analysis.get("retest") or {}).get("status") == "pending":
+            self._retests[ev.id] = (ev.is_night_mode, ev.analysis)
+        if flows:
+            self._trade_after[ev.id] = math.ceil(end_ts)
 
         self._log_close(ev, status)
         self._notify(self.tg_close, ev.is_night_mode,
@@ -2006,25 +2062,58 @@ class BtcPulseDetector:
         }
 
     def _check_retests(self, now: float) -> None:
-        from telegram_bot import msg_event_retest
-
         for event_id, (night, analysis) in list(self._retests.items()):
             if now < analysis["retest"]["start_ts"] + 60:
                 continue
             result = evaluate_retest(analysis["retest"], self.state, now)
             if result is None:
                 continue
-            updated = {**analysis, "retest": result}
-            try:
-                self.db.update_event_analysis(event_id, json.dumps(updated, ensure_ascii=False))
-            except Exception:
-                log.exception("failed to save retest for %s", event_id)
-                continue
-            del self._retests[event_id]
-            log.info("BTC PULSE RETEST id=%s status=%s", event_id, result["status"])
-            if result["status"] in ("held", "invalidated") and now - result["result_ts"] <= 90:
-                muted = night or is_in_time_window(now, self.sleep_window, self.tz_offset)
-                self._notify(self.tg_close, muted, lambda: msg_event_retest(event_id, result))
+            self._finish_retest(event_id, result, now)
+
+    def _finish_retest(self, event_id, result, now) -> None:
+        from telegram_bot import msg_event_retest
+        if event_id not in self._retests:
+            return
+        night, analysis = self._retests[event_id]
+        updated = {**analysis, "retest": result}
+        try:
+            self.db.update_event_analysis(event_id, json.dumps(updated, ensure_ascii=False))
+        except Exception:
+            log.exception("failed to save retest for %s", event_id)
+            return
+        del self._retests[event_id]
+        log.info("BTC PULSE RETEST id=%s status=%s", event_id, result["status"])
+        if result["status"] in ("held", "invalidated") and now - result["result_ts"] <= 90:
+            muted = night or is_in_time_window(now, self.sleep_window, self.tz_offset)
+            self._notify(self.tg_close, muted, lambda: msg_event_retest(event_id, result))
+
+    async def recover_retest_loop(self) -> None:
+        retries = {}
+        while True:
+            now = time.time()
+            retries = {k: v for k, v in retries.items() if k in self._retests}
+            for event_id, (_, analysis) in list(self._retests.items()):
+                spec = analysis["retest"]
+                due, delay = retries.get(event_id, (spec["deadline_ts"] + 15, 30))
+                if now < due:
+                    continue
+                retries[event_id] = (now + delay, min(1800, delay * 2))
+                try:
+                    bars = await asyncio.to_thread(self.collector.recover_retest_bars, self.db, spec)
+                    result = evaluate_retest(spec, self.state, time.time(), recovered=bars)
+                    if result:
+                        self._finish_retest(event_id, result, time.time())
+                    elif event_id in self._retests:
+                        known = {b.minute_idx for b in bars}
+                        missing = [m * 60 for m in range(int(spec["start_ts"] // 60), int(spec["deadline_ts"] // 60))
+                                   if m not in known]
+                        if spec.get("missing_minutes") != missing:
+                            updated = {**analysis, "retest": {**spec, "missing_minutes": missing}}
+                            self.db.update_event_analysis(event_id, json.dumps(updated, ensure_ascii=False))
+                            self._retests[event_id] = (self._retests[event_id][0], updated)
+                except Exception:
+                    log.exception("retest backfill deferred for %s", event_id)
+            await asyncio.sleep(5)
 
     def _log_close(self, ev: Event, status: str) -> None:
         dur = ev.closed_at - ev.triggered_at
@@ -2044,12 +2133,13 @@ class BtcPulseDetector:
         )
 
     def flush(self, now: float | None = None) -> None:
+        started = time.monotonic()
         try:
             if self.pending_liqs:
                 self.db.insert_liquidations(self.pending_liqs)
                 self.pending_liqs.clear()
             ev = self.event
-            if ev:
+            if ev and self._closing is None:
                 if ev.pending:
                     self.db.add_timeline(ev.pending)
                     ev.pending.clear()
@@ -2057,11 +2147,22 @@ class BtcPulseDetector:
                     ev.cluster = compute_price_cluster(ev.liqs, self.cluster_bin_usd)
                     self.db.upsert_event(ev.to_row())
                     self._last_save = now
+            self._flush_failures = 0
         except Exception:
-            log.exception("database flush failed")
+            self._flush_failures += 1
+            log.exception("database flush failed (attempt %d)", self._flush_failures)
+            if self._flush_failures >= 3 or now is None:
+                raise
+        finally:
+            self.last_flush_seconds = time.monotonic() - started
 
     def shutdown(self) -> None:
         self._checkpoint_feeds(time.time())
         self.flush()
         if self.event:
-            self._close("interrupted")
+            if self._closing:
+                self._close(*self._closing)
+            else:
+                self._close("interrupted")
+            if self.event:
+                raise RuntimeError("event finalization incomplete during shutdown")
