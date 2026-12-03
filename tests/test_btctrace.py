@@ -409,17 +409,24 @@ class TestEventEvidenceAndRetest(unittest.TestCase):
     def test_live_clock_boundary_and_historical_as_of(self) -> None:
         self.assertIsNone(col.liquidation_time_issue(1000, 1060, 60))
         self.assertEqual(col.liquidation_time_issue(1000, 1061, 60), "stale_event_time")
-        self.assertEqual(col.liquidation_time_issue(1000.001, 1000, 60), "future_event_time")
+        self.assertIsNone(col.liquidation_time_issue(1005, 1000, 60))
+        self.assertEqual(col.liquidation_time_issue(1005.001, 1000, 60), "future_event_time")
         db = db_mod.Database(":memory:")
         self.addCleanup(db.close)
         db.insert_liquidations([
             (ts, "BTC-USDT-SWAP", "USDT", "LONG", 60000, 1, 60000, "okx", arrival)
-            for ts, arrival in ((1000, 1061), (1001, 1101), (1050, 1000), (1002, None), (0, 1000))
+            for ts, arrival in ((1000, 1061), (1001, 1101), (1050, 1000), (1004, 1000), (1002, None), (0, 1000))
         ])
         rows = az._historical_liquidations(db, {}, 0, 1100)
-        self.assertEqual([r["ts"] for r in rows], [1000, 1002])
+        self.assertEqual([r["ts"] for r in rows], [1000, 1002, 1004])
         pre = az.evaluate_precursor(col.MarketState(), db, {}, now_ts=1100)
-        self.assertEqual(pre["pre_liq_usd"], 60000)
+        self.assertEqual(pre["pre_liq_usd"], 120000)
+        det = az.BtcPulseDetector(_make_cfg(db.path), db, col.MarketState())
+        det.on_liq(col.Liq(1004, 1000, "BTCUSDT", "USDT", "LONG", 60000, 1, 60000))
+        det.on_liq(col.Liq(1006, 1000, "BTCUSDT", "USDT", "LONG", 60000, 1, 60000))
+        self.assertEqual(det.window.total, 60000)
+        self.assertEqual(det.rejected_liqs[("binance", "future_event_time")], 1)
+        self.assertEqual(len(det.pending_liqs), 2)
 
     def test_rolling_window_expires_out_of_order_events_and_caps_clock_skew(self) -> None:
         window = az.BtcRollingWindow(60)

@@ -9,7 +9,7 @@
 ## 核心功能
 
 1. **四所全网纯净实时采集（免 API Key + IP 防封安全网）**
-   - **强平流**：`Binance` (`BTCUSDT`/`BTCUSDC` + 币本位 `BTCUSD_PERP`) + `Bybit` (`BTCUSDT`/`BTCUSD`) + `OKX` (`BTC-USDT-SWAP`/`BTC-USD-SWAP`/`BTC-USDC-SWAP`)，默认触发门槛 `$1.5M`（夜间 `3x`）。实时窗口按强平事件时间计算。超过窗口长度的迟到记录、缺少事件时间的记录和时间戳领先接收时间超过 5 秒的记录只保存在原始强平表（开启 `store_all_liquidations` 时）。
+   - **强平流**：`Binance` (`BTCUSDT`/`BTCUSDC` + 币本位 `BTCUSD_PERP`) + `Bybit` (`BTCUSDT`/`BTCUSD`) + `OKX` (`BTC-USDT-SWAP`/`BTC-USD-SWAP`/`BTC-USDC-SWAP`)，默认触发门槛 `$1.5M`，全天相同。实时窗口按强平事件时间计算。超过窗口长度的迟到记录、缺少事件时间的记录和时间戳领先接收时间超过 5 秒的记录只保存在原始强平表（开启 `store_all_liquidations` 时）。
    - **微观与美盘溢价**：全网三所汇总 OI（7 天历史分位 + 同口径 ΔOI）、Coinbase 现货溢价指数 (`CB Premium %`)、三所资金费率、Binance 1m 现货/合约主动买卖差 (CVD) 与 5m 散户/大户多空比。
    - **IP 防封安全网**：单实例互斥锁、域名级 RPM 限速桶 + 请求抖动、Binance 权重表头 (`1400/1800`) 主动降速、HTTP `429/418/403` 与 OKX `50011` / Bybit `10006` 递增退避熔断（`300s → 900s → 1800s` + Telegram 三级告警）、WS 断线风暴防护。
 2. **盘中左侧接针滤波器（0~100 接针衰竭评分）**

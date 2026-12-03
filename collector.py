@@ -38,7 +38,7 @@ def liquidation_time_issue(ts: float, arrival: float, max_age: float) -> str | N
         return "missing_event_time"
     if not math.isfinite(arrival) or arrival <= 0:
         return "invalid_arrival"
-    if ts > arrival:
+    if ts - arrival > LIQUIDATION_CLOCK_SKEW_SECONDS:
         return "future_event_time"
     if arrival - ts > max_age:
         return "stale_event_time"
