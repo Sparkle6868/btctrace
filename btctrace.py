@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import dataclass
 import argparse
 import asyncio
 import json
@@ -22,6 +23,7 @@ import math
 import os
 import random
 import signal
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -32,6 +34,7 @@ from analyzer import (
     build_morning_report,
     compute_price_cluster,
     event_retest_label,
+    hydrate_state_from_metrics,
 )
 from collector import Bar1m, Liq, MarketCollector, MarketState
 from config import fmt_net_usd, fmt_usd, load_config, local_dt, parse_hhmm
@@ -46,8 +49,13 @@ from telegram_bot import (
     make_notifier,
     msg_bedtime_checkup,
     msg_morning_report,
+    command_verb,
+    msg_interrupted,
+    msg_paused_hint,
+    msg_restart_ack,
     msg_safety_alert,
     msg_start,
+    msg_start_held,
 )
 
 log = logging.getLogger("btctrace")
@@ -89,6 +97,28 @@ def _acquire_singleton_lock(lock_path: str | Path):
     return f
 
 
+def _service_lock_path(cfg: dict) -> Path | None:
+    if not cfg.get("safety", {}).get("enable_singleton_lock", True):
+        return None
+    raw = str(cfg["storage"]["path"])
+    if raw == ":memory:":
+        return None
+    return Path(raw).with_suffix(".lock")
+
+
+def service_is_running(cfg: dict) -> bool:
+    """True when the live service already holds the singleton lock."""
+    lock_path = _service_lock_path(cfg)
+    if lock_path is None:
+        return False
+    try:
+        handle = _acquire_singleton_lock(lock_path)
+    except RuntimeError:
+        return True
+    _release_singleton_lock(handle)
+    return False
+
+
 def _release_singleton_lock(f) -> None:
     if f is None:
         return
@@ -108,6 +138,85 @@ def _release_singleton_lock(f) -> None:
         f.close()
     except OSError:
         pass
+
+
+# --------------------------------------------------------------------------
+# 连续启动限制：崩溃重启不能每 5 秒重新暖机
+# --------------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class StartAdmission:
+    allowed: bool
+    recent: int
+    window_s: float
+
+
+def _start_limit(cfg: dict) -> tuple[int, float]:
+    safety = cfg.get("safety") or {}
+    try:
+        count = int(safety.get("start_limit_count", 3))
+        window = float(safety.get("start_limit_window_seconds", 600))
+    except (TypeError, ValueError):
+        return 3, 600.0
+    return count, window
+
+
+def admit_service_start(db: Database, *, now: float, limit: int, window_s: float) -> StartAdmission:
+    """Record this process start. Too many recent starts must not contact exchanges."""
+    if limit <= 0 or window_s <= 0:
+        return StartAdmission(True, 0, window_s)
+    raw = db.get_settings().get("service.starts", "[]")
+    try:
+        parsed = json.loads(raw)
+        history = [float(item) for item in parsed if isinstance(item, (int, float)) and math.isfinite(float(item))]
+    except (TypeError, ValueError, json.JSONDecodeError):
+        history = []
+        log.warning("ignoring unreadable service start history")
+    history = [ts for ts in history if now - window_s < ts <= now]
+    if len(history) >= limit:
+        return StartAdmission(False, len(history), window_s)
+    history.append(now)
+    db.set_settings({"service.starts": json.dumps(history)})
+    return StartAdmission(True, len(history), window_s)
+
+
+def clear_service_starts(db: Database) -> None:
+    db.delete_settings(keys=["service.starts"])
+
+
+async def _send_and_wait(notifier, text: str) -> str:
+    try:
+        outcome = await asyncio.wait_for(
+            asyncio.wrap_future(notifier.send(text)),
+            timeout=float(notifier.timeout) + 5,
+        )
+    except Exception:
+        log.warning("telegram notice was not confirmed")
+        return "unknown"
+    return outcome if isinstance(outcome, str) else "unknown"
+
+
+def request_service_restart(db: Database, loop, stop: asyncio.Event, notifier) -> None:
+    """Clear the start limit and ask the supervisor to launch a fresh process."""
+    clear_service_starts(db)
+    if notifier is not None:
+        try:
+            notifier.send(msg_restart_ack())
+        except Exception:
+            log.exception("failed to send restart acknowledgement")
+    try:
+        loop.call_soon_threadsafe(stop.set)
+    except RuntimeError:
+        stop.set()
+
+
+async def _wait_for_shutdown(stop: asyncio.Event) -> None:
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except (NotImplementedError, RuntimeError):
+            pass
+    await stop.wait()
 
 
 # --------------------------------------------------------------------------
@@ -376,206 +485,259 @@ async def supervise(tasks: list[asyncio.Task], stop: asyncio.Event) -> None:
 
 async def run(cfg: dict, simulate: bool) -> None:
     db = Database(cfg["storage"]["path"])
-    stale = db.recover_open_events()
-    if stale:
-        log.info("marked %d unfinished event(s) from previous run as 'interrupted'", stale)
-
-    state = MarketState()
-    notifier = make_notifier(cfg)
-
-    def _on_circuit_trip(ex_name: str, pause_s: float, reason: str) -> None:
-        if notifier:
-            try:
-                notifier.send(msg_safety_alert(ex_name, pause_s, reason))
-            except Exception:
-                log.exception("failed to send circuit-trip safety alert")
-
-    collector = MarketCollector(cfg, state, on_circuit_trip=None if simulate else _on_circuit_trip)
-    base_cfg = {section: dict(cfg[section]) for section in ("detection", "schedule", "scoring")}
-    det = BtcPulseDetector(
-        cfg,
-        db,
-        state,
-        notifier=notifier,
-        collector=None if simulate else collector,
-        base_cfg=base_cfg,
-    )
-    if not simulate:
-        loaded = det.load_persisted_params()
-        if loaded:
-            log.info("loaded persisted param overrides from db: %s", ", ".join(loaded))
-
-    warmup_summary = None
-    if not simulate:
-        loop = asyncio.get_running_loop()
-        log.info("warming up multi-exchange 1m klines, 7d OI (Binance/Bybit/OKX), Coinbase premium, and L/S ratios...")
-        warmup_summary = await loop.run_in_executor(None, collector.warmup, db, 8)
-        total = state.oi_view(time.time())["total"]
-        oi_disp = f"{total:.0f} BTC" if total is not None else "missing"
-        log.info(
-            "warmup complete: %d kline bars, %d OI hours, %d CB points, %d L/S points, global_oi=%s (errors=%d)",
-            warmup_summary["klines"],
-            warmup_summary["oi_hours"],
-            warmup_summary.get("cb_points", 0),
-            warmup_summary["ls_points"],
-            oi_disp,
-            len(warmup_summary["errors"]),
-        )
-        if warmup_summary["errors"]:
-            log.warning("warmup partial errors: %s", "; ".join(warmup_summary["errors"][:4]))
-
-    db.recover_report_deliveries()
-    scheduler = DailyScheduler(db)
+    notifier = None
+    det = None
+    poller: TelegramCommandPoller | None = None
+    tasks: list[asyncio.Task] = []
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, stop.set)
-        except (NotImplementedError, RuntimeError):
-            pass
+    try:
+        stale = db.recover_open_events()
+        if stale:
+            log.warning("marked %d unfinished event(s) from previous run as interrupted", stale)
+        if not simulate and os.environ.get("BTCTRACE_MANUAL_START") == "1":
+            clear_service_starts(db)
+            log.info("manual start cleared the previous start limit")
 
-    poller: TelegramCommandPoller | None = None
-    if not simulate:
-        def _handle_tg_command(text: str, cid: str, uid: str | None) -> None:
-            if stop.is_set() or notifier is None:
-                return
-            try:
-                reply = handle_telegram_command(
-                    det, text, cid, bot_username=poller.bot_username if poller else None
+        notifier = make_notifier(cfg)
+        interrupt_sent = False
+        if stale and notifier is not None:
+            interrupt_sent = (await _send_and_wait(notifier, msg_interrupted(stale))) == "sent"
+
+        if not simulate:
+            limit, window = _start_limit(cfg)
+            admission = admit_service_start(db, now=time.time(), limit=limit, window_s=window)
+            if not admission.allowed:
+                log.error(
+                    "start limit reached: %d starts in %.0fs; holding without exchange connections",
+                    admission.recent,
+                    admission.window_s,
                 )
-                if reply:
-                    notifier.send(reply)
-            except Exception:
-                log.exception("failed to handle telegram command")
+                commands = bool(cfg.get("telegram", {}).get("commands_enabled", True))
+                if notifier is not None:
+                    await _send_and_wait(
+                        notifier,
+                        msg_start_held(admission.recent, admission.window_s, commands=commands),
+                    )
+                if notifier is not None and commands:
+                    def _paused_command(text: str, cid: str, uid: str | None) -> None:
+                        if command_verb(text) == "/restart":
+                            log.warning("telegram /restart accepted while exchanges are paused")
+                            request_service_restart(db, loop, stop, notifier)
+                            return
+                        try:
+                            notifier.send(msg_paused_hint())
+                        except Exception:
+                            log.exception("failed to reply while paused")
 
-        def _dispatch_tg_command(text: str, cid: str, uid: str | None) -> None:
-            if stop.is_set() or loop.is_closed():
+                    try:
+                        poller = make_command_poller(cfg, notifier, _paused_command)
+                        if poller:
+                            poller.start()
+                    except Exception:
+                        log.exception("paused telegram listener failed")
+                await _wait_for_shutdown(stop)
+                clear_service_starts(db)
+                log.warning("paused process is exiting; the next start may contact exchanges")
                 return
-            # 在 poller 后台线程里按需刷新一次实时 OI/基差，再把计算与回复投递到事件循环
-            head = text.strip().split(None, 1)[0].partition("@")[0].lower()
-            if head in ("/check", "/bedtime", "/risk", "/night", "/morning", "/overnight", "/status"):
+
+        state = MarketState()
+
+        def _on_circuit_trip(ex_name: str, pause_s: float, reason: str) -> None:
+            if notifier:
                 try:
-                    collector.poll_fast(min_gap=15.0)
-                    if head in ("/check", "/bedtime", "/risk", "/night", "/morning", "/overnight"):
-                        collector.poll_ls()
+                    notifier.send(msg_safety_alert(ex_name, pause_s, reason))
                 except Exception:
-                    log.debug("on-demand command poll failed")
+                    log.exception("failed to send circuit-trip safety alert")
+
+        collector = MarketCollector(cfg, state, on_circuit_trip=None if simulate else _on_circuit_trip)
+        base_cfg = {section: dict(cfg[section]) for section in ("detection", "schedule", "scoring")}
+        det = BtcPulseDetector(
+            cfg,
+            db,
+            state,
+            notifier=notifier,
+            collector=None if simulate else collector,
+            base_cfg=base_cfg,
+        )
+        if not simulate:
+            loaded = det.load_persisted_params()
+            if loaded:
+                log.info("loaded persisted param overrides from db: %s", ", ".join(loaded))
+
+        warmup_summary = None
+        if not simulate:
+            loop = asyncio.get_running_loop()
+            log.info("warming up multi-exchange 1m klines, 7d OI (Binance/Bybit/OKX), Coinbase premium, and L/S ratios...")
+            warmup_summary = await loop.run_in_executor(None, collector.warmup, db, 8)
+            total = state.oi_view(time.time())["total"]
+            oi_disp = f"{total:.0f} BTC" if total is not None else "missing"
+            log.info(
+                "warmup complete: %d kline bars, %d OI hours, %d CB points, %d L/S points, global_oi=%s (errors=%d)",
+                warmup_summary["klines"],
+                warmup_summary["oi_hours"],
+                warmup_summary.get("cb_points", 0),
+                warmup_summary["ls_points"],
+                oi_disp,
+                len(warmup_summary["errors"]),
+            )
+            if warmup_summary["errors"]:
+                log.warning("warmup partial errors: %s", "; ".join(warmup_summary["errors"][:4]))
+
+        db.recover_report_deliveries()
+        db.recover_event_notices()
+        scheduler = DailyScheduler(db)
+        for sig in (signal.SIGINT, signal.SIGTERM):
             try:
-                loop.call_soon_threadsafe(_handle_tg_command, text, cid, uid)
-            except RuntimeError:
+                loop.add_signal_handler(sig, stop.set)
+            except (NotImplementedError, RuntimeError):
                 pass
 
-        poller = make_command_poller(cfg, notifier, _dispatch_tg_command)
-        if poller:
-            poller.start()
+        poller: TelegramCommandPoller | None = None
+        if not simulate:
+            def _handle_tg_command(text: str, cid: str, uid: str | None) -> None:
+                if stop.is_set() or notifier is None:
+                    return
+                try:
+                    reply = handle_telegram_command(
+                        det, text, cid, bot_username=poller.bot_username if poller else None
+                    )
+                    if reply:
+                        notifier.send(reply)
+                except Exception:
+                    log.exception("failed to handle telegram command")
 
-    d = cfg["detection"]
-    sch = cfg["schedule"]
-    log.info(
-        "BTCTrace started | day=%s night=x%s (%s) density=%ss | bedtime=%s morning=%s | db=%s | tg=%s",
-        fmt_usd(float(d["min_total_usd"])),
-        d["night_multiplier"],
-        sch["sleep_window"],
-        d["min_active_seconds"],
-        sch["bedtime_report_time"],
-        sch["morning_report_time"],
-        db.path,
-        "on" if notifier else "off",
-    )
+            def _dispatch_tg_command(text: str, cid: str, uid: str | None) -> None:
+                if stop.is_set() or loop.is_closed():
+                    return
+                if command_verb(text) == "/restart":
+                    log.warning("telegram /restart accepted")
+                    request_service_restart(db, loop, stop, notifier)
+                    return
+                # 在 poller 后台线程里按需刷新一次实时 OI/基差，再把计算与回复投递到事件循环
+                head = text.strip().split(None, 1)[0].partition("@")[0].lower()
+                if head in ("/check", "/bedtime", "/risk", "/night", "/morning", "/overnight", "/status"):
+                    try:
+                        collector.poll_fast(min_gap=15.0)
+                        if head in ("/check", "/bedtime", "/risk", "/night", "/morning", "/overnight"):
+                            collector.poll_ls()
+                    except Exception:
+                        log.debug("on-demand command poll failed")
+                try:
+                    loop.call_soon_threadsafe(_handle_tg_command, text, cid, uid)
+                except RuntimeError:
+                    pass
 
-    def _on_ws_ready() -> None:
-        tg_cfg = cfg["telegram"]
-        if not (notifier and tg_cfg.get("notify_on_start", True)):
-            return
-        cooldown = float(tg_cfg.get("start_cooldown_seconds", 180))
-        if not allow_start_notify(db.path, cooldown):
-            log.warning("startup telegram notification suppressed (rate limit within %.0fs)", cooldown)
-            return
-        notifier.send(
-            msg_start(
-                cfg,
-                stale=stale,
-                overridden=det.overrides,
-                commands_enabled=poller is not None,
-                warmup=warmup_summary,
-            )
+            poller = make_command_poller(cfg, notifier, _dispatch_tg_command)
+            if poller:
+                poller.start()
+
+        d = cfg["detection"]
+        sch = cfg["schedule"]
+        log.info(
+            "BTCTrace started | threshold=%s density=%ss | bedtime=%s morning=%s | db=%s | tg=%s",
+            fmt_usd(float(d["min_total_usd"])),
+            d["min_active_seconds"],
+            sch["bedtime_report_time"],
+            sch["morning_report_time"],
+            db.path,
+            "on" if notifier else "off",
         )
 
-    tasks = [
-        asyncio.create_task(
-            ticker(
-                det,
-                db,
-                collector,
-                float(cfg["storage"]["retention_days"]),
-            )
-        )
-    ]
-    if simulate:
-        tasks.append(asyncio.create_task(simulate_feed(det, state, stop)))
-    else:
-        src = cfg["source"]
-        tasks.append(
-            asyncio.create_task(
-                collector.ws_stream_loop(
-                    "fstream", src["fstream_ws_url"], None, det.on_liq, on_first_connect=_on_ws_ready
+        def _on_ws_ready() -> None:
+            tg_cfg = cfg["telegram"]
+            if not (notifier and tg_cfg.get("notify_on_start", True)):
+                return
+            cooldown = float(tg_cfg.get("start_cooldown_seconds", 180))
+            if not allow_start_notify(db.path, cooldown):
+                log.warning("startup telegram notification suppressed (rate limit within %.0fs)", cooldown)
+                return
+            notifier.send(
+                msg_start(
+                    cfg,
+                    stale=0 if interrupt_sent else stale,
+                    overridden=det.overrides,
+                    commands_enabled=poller is not None,
+                    warmup=warmup_summary,
                 )
             )
-        )
-        tasks.append(
+
+        tasks = [
             asyncio.create_task(
-                collector.ws_stream_loop("dstream", src["dstream_ws_url"], "COINM", det.on_liq)
+                ticker(
+                    det,
+                    db,
+                    collector,
+                    float(cfg["storage"]["retention_days"]),
+                )
             )
-        )
-        tasks.append(
-            asyncio.create_task(
-                collector.ws_stream_loop("spot", src["spot_ws_url"], "SPOT", det.on_liq)
-            )
-        )
-        if src.get("bybit_enabled", True):
+        ]
+        if simulate:
+            tasks.append(asyncio.create_task(simulate_feed(det, state, stop)))
+        else:
+            src = cfg["source"]
             tasks.append(
                 asyncio.create_task(
-                    collector.ws_bybit_loop(
-                        "bybit_lin", src["bybit_linear_ws_url"], "allLiquidation.BTCUSDT", det.on_liq
+                    collector.ws_stream_loop(
+                        "fstream", src["fstream_ws_url"], None, det.on_liq, on_first_connect=_on_ws_ready
                     )
                 )
             )
             tasks.append(
                 asyncio.create_task(
-                    collector.ws_bybit_loop(
-                        "bybit_inv", src["bybit_inverse_ws_url"], "allLiquidation.BTCUSD", det.on_liq
-                    )
+                    collector.ws_stream_loop("dstream", src["dstream_ws_url"], "COINM", det.on_liq)
                 )
             )
-        if src.get("okx_enabled", True):
             tasks.append(
                 asyncio.create_task(
-                    collector.ws_okx_loop("okx", src["okx_ws_url"], det.on_liq)
+                    collector.ws_stream_loop("spot", src["spot_ws_url"], "SPOT", det.on_liq)
                 )
             )
-        if src.get("trade_flow_enabled", True):
-            for name, url_key, venue in (("trade_spot", "spot_trade_ws_url", "SPOT"),
-                                         ("trade_perp", "perp_trade_ws_url", "USDT")):
-                tasks.append(asyncio.create_task(
-                    collector.ws_stream_loop(name, src[url_key], venue, det.on_liq)
-                ))
-        tasks.append(asyncio.create_task(collector.rest_poll_loop(db)))
-        tasks.append(asyncio.create_task(scheduler.poll(det, collector, notifier)))
-        tasks.append(asyncio.create_task(det.recover_retest_loop()))
+            if src.get("bybit_enabled", True):
+                tasks.append(
+                    asyncio.create_task(
+                        collector.ws_bybit_loop(
+                            "bybit_lin", src["bybit_linear_ws_url"], "allLiquidation.BTCUSDT", det.on_liq
+                        )
+                    )
+                )
+                tasks.append(
+                    asyncio.create_task(
+                        collector.ws_bybit_loop(
+                            "bybit_inv", src["bybit_inverse_ws_url"], "allLiquidation.BTCUSD", det.on_liq
+                        )
+                    )
+                )
+            if src.get("okx_enabled", True):
+                tasks.append(
+                    asyncio.create_task(
+                        collector.ws_okx_loop("okx", src["okx_ws_url"], det.on_liq)
+                    )
+                )
+            if src.get("trade_flow_enabled", True):
+                for name, url_key, venue in (("trade_spot", "spot_trade_ws_url", "SPOT"),
+                                             ("trade_perp", "perp_trade_ws_url", "USDT")):
+                    tasks.append(asyncio.create_task(
+                        collector.ws_stream_loop(name, src[url_key], venue, det.on_liq)
+                    ))
+            tasks.append(asyncio.create_task(collector.rest_poll_loop(db)))
+            tasks.append(asyncio.create_task(scheduler.poll(det, collector, notifier)))
+            tasks.append(asyncio.create_task(det.recover_retest_loop()))
 
-    try:
         await supervise(tasks, stop)
     finally:
         stop.set()
         if poller:
             poller.close()
-        for t in tasks:
-            t.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         # A cancelled report await can leave its synchronous DB reader running.
         await loop.shutdown_default_executor()
         try:
-            det.shutdown()
+            if det is not None:
+                det.shutdown()
         finally:
             if notifier:
                 notifier.close()
@@ -604,7 +766,36 @@ def cmd_probe(cfg: dict) -> int:
     return 0 if res["ok"] else 1
 
 
+def _print_stored_report(cfg: dict, kind: str, hours: float | None) -> int:
+    print("服务正在运行，本次只读取已保存的数据，不请求交易所。")
+    path = str(cfg["storage"]["path"])
+    if not Path(path).exists():
+        print("还没有已保存的数据库。")
+        return 1
+    try:
+        db = Database(path, readonly=True)
+    except (OSError, sqlite3.Error) as exc:
+        print(f"无法只读打开数据库: {exc}")
+        return 1
+    try:
+        state = MarketState()
+        now = time.time()
+        hydrate_state_from_metrics(state, db, now - 7 * 86400, now)
+        tz = float(cfg["schedule"]["tz_offset_hours"])
+        if kind == "check":
+            rep = build_bedtime_checkup(state, db, cfg, now_ts=now)
+            print(_plain(msg_bedtime_checkup(rep, tz_offset_hours=tz)))
+        else:
+            rep = build_morning_report(state, db, cfg, hours=hours, now_ts=now)
+            print(_plain(msg_morning_report(rep, tz_offset_hours=tz)))
+        return 0
+    finally:
+        db.close()
+
+
 def cmd_check(cfg: dict) -> int:
+    if service_is_running(cfg):
+        return _print_stored_report(cfg, "check", None)
     db = Database(cfg["storage"]["path"])
     try:
         state = MarketState()
@@ -618,11 +809,13 @@ def cmd_check(cfg: dict) -> int:
 
 
 def cmd_night(cfg: dict, hours: float | None) -> int:
+    h = float(hours if (hours is not None and hours > 0) else cfg["schedule"]["overnight_lookback_hours"])
+    if service_is_running(cfg):
+        return _print_stored_report(cfg, "night", h)
     db = Database(cfg["storage"]["path"])
     try:
         state = MarketState()
         collector = MarketCollector(cfg, state)
-        h = float(hours if (hours is not None and hours > 0) else cfg["schedule"]["overnight_lookback_hours"])
         collector.warmup(db=db, hours_kline=min(16, int(math.ceil(h)) + 1))
         rep = build_morning_report(state, db, cfg, hours=h)
         print(_plain(msg_morning_report(rep, tz_offset_hours=float(cfg["schedule"]["tz_offset_hours"]))))
@@ -972,12 +1165,10 @@ def main() -> None:
         cfg["detection"].update(
             window_seconds=12,
             min_total_usd=400_000,
-            night_multiplier=1.0,
             min_active_seconds=6,
             quiet_seconds=4,
             baseline_multiplier=0.0,
         )
-        cfg["schedule"]["sleep_window"] = "off"
         asyncio.run(run(cfg, simulate=True))
         return
 

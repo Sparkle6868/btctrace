@@ -43,11 +43,12 @@ safety:
   ws_max_reconnects_10m: 8          # 10 分钟内同一条 WS 重连超 8 次自动冷却 120s
   ws_storm_cooldown_seconds: 120
   enable_singleton_lock: true       # 单实例文件锁，防止误开多个 btctrace 叠加请求
+  start_limit_count: 3              # 窗口内允许接触交易所的启动次数，下一次只守候、不再暖机
+  start_limit_window_seconds: 600   # 上述次数的滚动窗口（秒）
 
 detection:
   window_seconds: 60                # 按交易所事件时间滚动；晚到超窗的有效记录仍用于事后历史统计
-  min_total_usd: 1_500_000          # 日间三所合并（BN+BB+OKX）60s 最小强平触发金额
-  night_multiplier: 3.0             # 睡眠时段门槛倍率（默认 01:30-07:00 为 $4.5M）
+  min_total_usd: 1_500_000          # 三所合并（BN+BB+OKX）60s 最小强平触发金额，全天相同
   min_active_seconds: 8             # 脉冲密度触发：视窗内至少 N 个不同秒出现强平（且金额>=0.5x阈值），0=关闭
   baseline_minutes: 60              # 基线回看分钟数
   min_baseline_minutes: 10          # 倍数基线所需完整在线分钟数
@@ -61,8 +62,6 @@ schedule:
   tz_offset_hours: 8.0              # 时区偏移（北京时间 UTC+8 = 8.0）
   bedtime_report_time: "01:00"      # 每日睡前「挂树风险体检」自动推送时间（HH:MM 或 off）
   morning_report_time: "07:00"      # 每日晨间「夜间复盘与拆对冲指南」推送时间（HH:MM 或 off）
-  sleep_window: "01:30-07:00"       # 夜间降噪时段（HH:MM-HH:MM 或 off）
-  night_mute_alerts: false          # true=睡眠时段仅静默记录进晨报，不弹实时强平推送
   overnight_lookback_hours: 6.0     # 晨报与 /night 默认回看小时数（01:00 -> 07:00 = 6h）
 
 scoring:

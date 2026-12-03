@@ -197,12 +197,24 @@ def _normalize_metric_row(row: dict) -> dict:
 
 
 class Database:
-    def __init__(self, path: str = "btctrace.db") -> None:
+    def __init__(self, path: str = "btctrace.db", *, readonly: bool = False) -> None:
+        self.readonly = readonly
         p = Path(path)
+        self._lock = threading.RLock()
+        if readonly:
+            if path == ":memory:" or not p.exists():
+                raise FileNotFoundError(path)
+            uri = p.resolve().as_uri() + "?mode=ro"
+            self.path = str(p)
+            self.conn = sqlite3.connect(uri, uri=True, timeout=10, check_same_thread=False)
+            self.conn.row_factory = sqlite3.Row
+            self.conn.execute("PRAGMA query_only=ON")
+            self.conn.execute("PRAGMA foreign_keys=ON")
+            self.conn.execute("PRAGMA busy_timeout=5000")
+            return
         if p.parent != Path("."):
             p.parent.mkdir(parents=True, exist_ok=True)
         self.path = str(p)
-        self._lock = threading.RLock()
         self.conn = sqlite3.connect(self.path, timeout=10, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
@@ -436,6 +448,30 @@ class Database:
                 "WHERE key IN ('scheduler.delivery.bedtime','scheduler.delivery.morning') AND value LIKE '% sending'",
                 (time.time(),))
 
+    def begin_event_notice(self, event_id: str, kind: str) -> None:
+        self.set_settings({"event.delivery.latest": f"{event_id} {kind} sending"})
+
+    def finish_event_notice(self, event_id: str, kind: str, outcome: str) -> None:
+        """Record the receipt only while this notice is still the in-flight one."""
+        with self._lock, self.conn:
+            self.conn.execute(
+                "UPDATE settings SET value=?, updated_at=? WHERE key=? AND value=?",
+                (f"{event_id} {kind} {outcome}", time.time(),
+                 "event.delivery.latest", f"{event_id} {kind} sending"),
+            )
+
+    def record_event_notice(self, event_id: str, kind: str, outcome: str) -> None:
+        self.set_settings({"event.delivery.latest": f"{event_id} {kind} {outcome}"})
+
+    def recover_event_notices(self) -> None:
+        """A crash while sending stays unknown and is not retried."""
+        with self._lock, self.conn:
+            self.conn.execute(
+                "UPDATE settings SET value=replace(value,' sending',' unknown'), updated_at=? "
+                "WHERE key='event.delivery.latest' AND value LIKE '% sending'",
+                (time.time(),),
+            )
+
     def get_settings(self, prefix: str = "") -> dict[str, str]:
         with self._lock:
             if prefix:
@@ -478,6 +514,7 @@ class Database:
     def close(self) -> None:
         with self._lock:
             try:
-                self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                if not self.readonly:
+                    self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             finally:
                 self.conn.close()

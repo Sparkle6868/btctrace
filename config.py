@@ -52,11 +52,12 @@ DEFAULTS: dict = {
         "ws_max_reconnects_10m": 8,
         "ws_storm_cooldown_seconds": 120,
         "enable_singleton_lock": True,
+        "start_limit_count": 3,
+        "start_limit_window_seconds": 600,
     },
     "detection": {
         "window_seconds": 60,
         "min_total_usd": 1_500_000,
-        "night_multiplier": 3.0,
         "min_active_seconds": 8,
         "baseline_minutes": 60,
         "min_baseline_minutes": 10,
@@ -70,8 +71,6 @@ DEFAULTS: dict = {
         "tz_offset_hours": 8.0,
         "bedtime_report_time": "01:00",
         "morning_report_time": "07:00",
-        "sleep_window": "01:30-07:00",
-        "night_mute_alerts": False,
         "overnight_lookback_hours": 6.0,
     },
     "scoring": {
@@ -183,7 +182,7 @@ def load_config(path: str) -> dict:
             cfg.setdefault(section, {}).update(values)
     # 兼容 _mini_yaml / PyYAML 把 "off" 解析成 False 的情况
     sched = cfg["schedule"]
-    for k in ("bedtime_report_time", "morning_report_time", "sleep_window"):
+    for k in ("bedtime_report_time", "morning_report_time"):
         if sched.get(k) is False or sched.get(k) is None:
             sched[k] = "off"
         else:
@@ -305,9 +304,7 @@ class ParamSpec:
 
 PARAM_SPECS: tuple[ParamSpec, ...] = (
     ParamSpec("min_total_usd", "detection", ("usd", "total", "min_usd", "amount"),
-              "usd", 1.0, 1e12, False, "日间视窗爆仓金额阈值", "500k / 1.2m / 50w"),
-    ParamSpec("night_multiplier", "detection", ("night_mult", "night_x", "sleep_mult"),
-              "multiplier", 1.0, 50.0, False, "夜间睡眠时段阈值倍率", "3x / 2.5"),
+              "usd", 1.0, 1e12, False, "视窗爆仓金额阈值", "500k / 1.2m / 50w"),
     ParamSpec("min_active_seconds", "detection", ("density", "active_s", "pulse"),
               "int", 0, 600, False, "脉冲密度触发秒数(0=关闭)", "8 / 0"),
     ParamSpec("window_seconds", "detection", ("window", "win", "window_s"),
@@ -328,13 +325,20 @@ PARAM_SPECS: tuple[ParamSpec, ...] = (
               "hhmm", 0.0, 0.0, False, "睡前挂树体检时间(UTC+8)", "01:00 / off"),
     ParamSpec("morning_report_time", "schedule", ("morning", "night_time"),
               "hhmm", 0.0, 0.0, False, "晨间拆锁简报时间(UTC+8)", "07:00 / off"),
-    ParamSpec("sleep_window", "schedule", ("sleep", "night_window"),
-              "hhmm_range", 0.0, 0.0, False, "夜间睡眠降噪时段(UTC+8)", "01:30-07:00 / off"),
     ParamSpec("overnight_lookback_hours", "schedule", ("lookback", "night_hours"),
               "hours", 1.0, 24.0, False, "晨报回看小时数", "6 / 8h"),
-    ParamSpec("night_mute_alerts", "schedule", ("night_mute", "mute_night"),
-              "bool", 0.0, 0.0, False, "睡眠时段完全静音推送", "false / true"),
 )
+
+RETIRED_PARAM_ALIASES = {
+    "night_multiplier", "night_mult", "night_x", "sleep_mult",
+    "sleep_window", "sleep", "night_window",
+    "night_mute_alerts", "night_mute", "mute_night",
+}
+
+
+def retired_param_name(name: str) -> bool:
+    return name.strip().lower() in RETIRED_PARAM_ALIASES
+
 
 PARAM_SPEC_MAP: dict[str, ParamSpec] = {s.key: s for s in PARAM_SPECS}
 PARAM_ALIAS_MAP: dict[str, ParamSpec] = {}
@@ -475,13 +479,14 @@ def parse_param_value(spec: ParamSpec, raw) -> int | float | str | bool:
     return int(val) if spec.kind in ("int", "minutes") else float(val)
 
 
-def parse_set_args(args_str: str) -> dict[str, int | float | str | bool]:
+def parse_set_args(args_str: str) -> tuple[dict[str, int | float | str | bool], list[str]]:
     normalized = args_str.replace("＝", "=").strip()
     tokens = normalized.split()
     if not tokens:
         raise ValueError("缺少参数，格式: /set <参数> <数值>")
 
     updates: dict[str, int | float | str | bool] = {}
+    retired: list[str] = []
     i = 0
     while i < len(tokens):
         tok = tokens[i]
@@ -515,13 +520,20 @@ def parse_set_args(args_str: str) -> dict[str, int | float | str | bool]:
                 raw_val = tokens[i + 1]
                 i += 2
             else:
+                if retired_param_name(k_part):
+                    retired.append(k_part.strip().lower())
+                    i += 1
+                    continue
                 resolve_param_key(k_part)
                 raise ValueError(f"参数 '{k_part}' 缺少数值")
 
+        if retired_param_name(k_part):
+            retired.append(k_part.strip().lower())
+            continue
         spec = resolve_param_key(k_part)
         updates[spec.key] = parse_param_value(spec, raw_val)
 
-    return updates
+    return updates, retired
 
 
 def fmt_usd(v: float) -> str:
@@ -557,8 +569,6 @@ def fmt_param_value(key: str, val) -> str:
     if key == "min_active_seconds":
         v = int(val)
         return "关闭 (0)" if v <= 0 else f"{v}s"
-    if key == "night_multiplier":
-        return f"x{float(val):g}"
     if key == "baseline_multiplier":
         v = float(val)
         return "关闭 (0)" if v <= 0 else f"x{v:g}"
@@ -568,6 +578,4 @@ def fmt_param_value(key: str, val) -> str:
     if key == "overnight_lookback_hours":
         v = float(val)
         return f"{int(v)}h" if v.is_integer() else f"{v:g}h"
-    if key == "night_mute_alerts":
-        return "开启" if val else "关闭"
     return str(val)

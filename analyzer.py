@@ -21,13 +21,22 @@ import time
 from collections import Counter, deque
 from typing import Sequence
 
-from collector import LIQUIDATION_CLOCK_SKEW_SECONDS, Liq, MarketCollector, MarketState, liquidation_time_issue
+from collector import (
+    LIQUIDATION_CLOCK_SKEW_SECONDS,
+    LS_FIELDS,
+    QUOTE_FIELDS,
+    ContractOI,
+    Liq,
+    MarketCollector,
+    MarketState,
+    liquidation_time_issue,
+)
 from config import (
     PARAM_SPEC_MAP,
+    RETIRED_PARAM_ALIASES,
     fmt_net_usd,
     fmt_param_value,
     fmt_usd,
-    is_in_time_window,
     parse_param_value,
 )
 from database import Database
@@ -859,6 +868,54 @@ def enrich_pulse_analysis(
 # --------------------------------------------------------------------------
 # 辅助：从内存 KlineStore + SQLite 聚合窗口 K 线流与 OI
 # --------------------------------------------------------------------------
+_STORED_OI_LEGS = (
+    (("binance", "BTCUSDT"), "oi_usdt_btc"),
+    (("binance", "BTCUSDC"), "oi_usdc_btc"),
+    (("binance", "BTCUSD_PERP"), "oi_coinm_btc"),
+)
+
+
+def _metric_value(row, key: str) -> float | None:
+    try:
+        value = row[key]
+    except (KeyError, IndexError):
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def hydrate_state_from_metrics(state: MarketState, db: Database, start_ts: float, end_ts: float) -> None:
+    """Replay saved minute rows into memory without writing the database."""
+    for row in db.get_metrics_range(start_ts, end_ts):
+        ts = _metric_value(row, "minute_ts")
+        if ts is None or ts <= 0:
+            continue
+        native = {}
+        for key, column in _STORED_OI_LEGS:
+            amount = _metric_value(row, column)
+            if amount is not None and amount > 0:
+                native[key] = ContractOI(amount, "BTC", amount, ts)
+        if native:
+            state.record_oi_snapshot(ts, None, None, None, native=native)
+        quotes = {}
+        for key in QUOTE_FIELDS:
+            amount = _metric_value(row, key)
+            if amount is not None:
+                quotes[key] = amount
+        premium = _metric_value(row, "coinbase_premium_cg_pct")
+        if premium is None:
+            premium = _metric_value(row, "coinbase_premium_pct")
+        if premium is not None:
+            quotes["coinbase_premium_pct"] = premium
+        if quotes:
+            state.record_quotes(ts, quotes)
+        for key in LS_FIELDS:
+            amount = _metric_value(row, key)
+            if amount is not None and amount > 0:
+                state.record_field(key, amount, ts, ts)
+
+
 def _aggregate_window_metrics(
     state: MarketState, db: Database | None, start_ts: float, end_ts: float
 ) -> dict:
@@ -1146,7 +1203,8 @@ def build_morning_report(
     ev_rows = db.get_events_range(start_ts, now) if db is not None else []
     feed_coverage = {}
     if db is not None:
-        state.feed_health.checkpoint(db, now)
+        if not getattr(db, "readonly", False):
+            state.feed_health.checkpoint(db, now)
         coverage = db.feed_coverage(start_ts, now)
         feed_coverage = {
             venue: min(coverage.get(feed, 0.0) for feed in feeds)
@@ -1609,7 +1667,6 @@ class BtcPulseDetector:
         sch = cfg["schedule"]
         self.window_s = float(d["window_seconds"])
         self.min_total = float(d["min_total_usd"])
-        self.night_mult = float(d["night_multiplier"])
         self.min_active_s = int(d["min_active_seconds"])
         self.base_min = int(d["baseline_minutes"])
         self.min_base_min = int(d["min_baseline_minutes"])
@@ -1622,8 +1679,6 @@ class BtcPulseDetector:
         self.tz_offset = float(sch.get("tz_offset_hours", 8.0))
         self.bedtime_time = str(sch.get("bedtime_report_time", "01:00"))
         self.morning_time = str(sch.get("morning_report_time", "07:00"))
-        self.sleep_window = str(sch.get("sleep_window", "01:30-07:00"))
-        self.night_mute = bool(sch.get("night_mute_alerts", False))
         self.lookback_hours = float(sch.get("overnight_lookback_hours", 6.0))
 
         self.store_all = bool(cfg["storage"].get("store_all_liquidations", True))
@@ -1659,20 +1714,15 @@ class BtcPulseDetector:
             row["event_id"]: row["anchor_ts"] for row in db.trade_flows()
         }
 
-    def effective_min_usd(self, now: float | None = None) -> tuple[float, bool]:
-        ts = time.time() if now is None else now
-        is_night = is_in_time_window(ts, self.sleep_window, self.tz_offset)
-        eff = self.min_total * (self.night_mult if is_night else 1.0)
-        return eff, is_night
+    def effective_min_usd(self, now: float | None = None) -> float:
+        return self.min_total
 
-    def end_usd_for(self, is_night: bool) -> float:
-        base = self.min_total * (self.night_mult if is_night else 1.0)
-        return base * self.end_ratio
+    def end_usd_for(self) -> float:
+        return self.min_total * self.end_ratio
 
     def get_params(self) -> dict[str, int | float | str | bool]:
         return {
             "min_total_usd": self.min_total,
-            "night_multiplier": self.night_mult,
             "min_active_seconds": self.min_active_s,
             "window_seconds": self.window_s,
             "baseline_multiplier": self.mult,
@@ -1683,9 +1733,7 @@ class BtcPulseDetector:
             "retest_minutes": self.cfg["scoring"]["retest_minutes"],
             "bedtime_report_time": self.bedtime_time,
             "morning_report_time": self.morning_time,
-            "sleep_window": self.sleep_window,
             "overnight_lookback_hours": self.lookback_hours,
-            "night_mute_alerts": self.night_mute,
         }
 
     def _set_param_attr(self, key: str, val, now: float | None = None) -> None:
@@ -1695,8 +1743,6 @@ class BtcPulseDetector:
             self.window.seconds = float(val)
         elif key == "min_total_usd":
             self.min_total = float(val)
-        elif key == "night_multiplier":
-            self.night_mult = float(val)
         elif key == "min_active_seconds":
             self.min_active_s = int(val)
         elif key == "baseline_multiplier":
@@ -1716,12 +1762,8 @@ class BtcPulseDetector:
             self.bedtime_time = str(val)
         elif key == "morning_report_time":
             self.morning_time = str(val)
-        elif key == "sleep_window":
-            self.sleep_window = str(val)
         elif key == "overnight_lookback_hours":
             self.lookback_hours = float(val)
-        elif key == "night_mute_alerts":
-            self.night_mute = bool(val)
         self.cfg[spec.section][key] = val
 
     def apply_params(
@@ -1771,7 +1813,17 @@ class BtcPulseDetector:
                 self.overrides.difference_update(target_keys)
         return changes
 
+    def drop_retired_params(self) -> list[str]:
+        """Delete saved night-mute and night-threshold settings."""
+        existing = self.db.get_settings(prefix="param.")
+        keys = [key for key in existing if key[len("param."):].lower() in RETIRED_PARAM_ALIASES]
+        if keys:
+            self.db.delete_settings(keys=keys)
+            log.info("removed retired settings: %s", ", ".join(keys))
+        return keys
+
     def load_persisted_params(self) -> list[str]:
+        self.drop_retired_params()
         raw_map = self.db.get_settings(prefix="param.")
         valid: dict = {}
         for full_key, raw_json in raw_map.items():
@@ -1822,7 +1874,7 @@ class BtcPulseDetector:
                 self._open(now, reason)
         else:
             ev.peak = max(ev.peak, w.total)
-            if w.total >= self.end_usd_for(ev.is_night_mode):
+            if w.total >= self.end_usd_for():
                 ev.last_hot = now
             elif now - ev.last_hot >= self.quiet:
                 self._close("closed", now=now)
@@ -1856,7 +1908,7 @@ class BtcPulseDetector:
 
     def _should_trigger(self, now: float) -> str | None:
         w = self.window
-        eff_min, _ = self.effective_min_usd(now)
+        eff_min = self.effective_min_usd(now)
         if w.total < 0.5 * eff_min:
             return None
         adequate, base = self.baseline_evidence(now)
@@ -1884,28 +1936,50 @@ class BtcPulseDetector:
         self._eid_seq = 1
         return base_id
 
-    def _notify(self, enabled: bool, is_night: bool, build) -> None:
-        if not (self.notifier and enabled):
-            return
-        if is_night and self.night_mute:
-            log.info("sleep_window mute active -> telegram notification suppressed")
+    def _notify(self, event_id: str, kind: str, enabled: bool, build) -> None:
+        if self.notifier is None or not enabled:
             return
         try:
-            self.notifier.send(build())
+            text = build()
         except Exception:
-            log.exception("failed to build/send telegram message")
+            log.exception("failed to build telegram message")
+            self.db.record_event_notice(event_id, kind, "failed")
+            return
+        try:
+            self.db.begin_event_notice(event_id, kind)
+            receipt = self.notifier.send(text)
+        except Exception:
+            log.exception("failed to send telegram message")
+            self.db.record_event_notice(event_id, kind, "failed")
+            return
+        hook = getattr(receipt, "add_done_callback", None)
+        if hook is None:
+            self.db.finish_event_notice(event_id, kind, "unknown")
+            return
+        hook(lambda done, eid=event_id, notice_kind=kind: self._finish_event_notice(eid, notice_kind, done))
+
+    def _finish_event_notice(self, event_id: str, kind: str, receipt) -> None:
+        try:
+            outcome = receipt.result()
+        except Exception:
+            outcome = "unknown"
+        if outcome not in ("sent", "failed", "unknown", "disabled"):
+            outcome = "unknown"
+        try:
+            self.db.finish_event_notice(event_id, kind, outcome)
+        except Exception:
+            log.exception("failed to record event notice for %s", event_id)
 
     def _open(self, now: float, reason: str) -> None:
         from telegram_bot import msg_event_open
 
         w = self.window
-        _, is_night = self.effective_min_usd(now)
         eid = self._next_event_id(now)
         ev = Event(
             eid,
             w.total,
             reason,
-            is_night,
+            False,
             now,
             self.max_tl,
         )
@@ -1916,10 +1990,9 @@ class BtcPulseDetector:
         self.event = ev
 
         log.warning(
-            "🚨 BTC PULSE OPEN id=%s reason=%s night=%s window=%s long=%.0f%% secs=%d (BN=%s BB=%s OKX=%s)",
+            "🚨 BTC PULSE OPEN id=%s reason=%s window=%s long=%.0f%% secs=%d (BN=%s BB=%s OKX=%s)",
             eid,
             reason,
-            is_night,
             fmt_usd(w.total),
             (100.0 * w.long / w.total) if w.total else 0.0,
             w.active_seconds,
@@ -1946,7 +2019,7 @@ class BtcPulseDetector:
         self.db.upsert_event(ev.to_row())
         if self._trade_enabled:
             self._save_flow(ev.id, "trigger", math.floor(now) - 1)
-        self._notify(self.tg_open, ev.is_night_mode,
+        self._notify(ev.id, "open", self.tg_open,
                      lambda: msg_event_open(ev, self.window_s, tz_offset_hours=self.tz_offset))
 
     def _apply_pulse_analysis(self, ev: Event, *, phase: str, now_ts: float) -> None:
@@ -2010,7 +2083,7 @@ class BtcPulseDetector:
             self._trade_after[ev.id] = math.ceil(end_ts)
 
         self._log_close(ev, status)
-        self._notify(self.tg_close, ev.is_night_mode,
+        self._notify(ev.id, "close", self.tg_close,
                      lambda: msg_event_close(ev, status, tz_offset_hours=self.tz_offset))
 
     def _checkpoint_feeds(self, now: float) -> None:
@@ -2073,9 +2146,8 @@ class BtcPulseDetector:
         del self._retests[event_id]
         log.info("BTC PULSE RETEST id=%s status=%s", event_id, result["status"])
         if result["status"] in ("held", "invalidated") and now - result["result_ts"] <= 90:
-            muted = night or is_in_time_window(now, self.sleep_window, self.tz_offset)
             trigger_ts = (analysis.get("event_times") or {}).get("trigger_ts")
-            self._notify(self.tg_close, muted,
+            self._notify(event_id, "retest", self.tg_close,
                          lambda: msg_event_retest(event_id, result, triggered_at=trigger_ts))
 
     async def recover_retest_loop(self) -> None:

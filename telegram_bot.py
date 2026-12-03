@@ -34,6 +34,7 @@ from config import (
     local_dt,
     parse_set_args,
     resolve_param_key,
+    retired_param_name,
 )
 from database import Database
 from market_feeds import liquidation_feeds
@@ -384,6 +385,7 @@ BOT_COMMANDS = [
     {"command": "events", "description": "查询近期 BTC 强平事件（1～15 次）"},
     {"command": "set", "description": "修改阈值，例: /set usd 400k bedtime 01:00"},
     {"command": "reset", "description": "恢复指定参数；不带参数恢复全部"},
+    {"command": "restart", "description": "清除启动限额并重新启动"},
     {"command": "readme", "description": "介绍 BTCTrace 核心功能、评分与作息机制"},
     {"command": "help", "description": "查看指令说明与参数列表"},
 ]
@@ -592,7 +594,7 @@ def allow_start_notify(db_path: str, cooldown_s: float, max_burst: int = 2) -> b
 # --------------------------------------------------------------------------
 # 消息卡片构建
 # --------------------------------------------------------------------------
-def msg_rule_summary(d: dict, sch: dict) -> str:
+def msg_rule_summary(d: dict, sch: dict | None = None) -> str:
     amount = float(d["min_total_usd"])
     mult = float(d["baseline_multiplier"])
     seconds = int(d["min_active_seconds"])
@@ -604,13 +606,50 @@ def msg_rule_summary(d: dict, sch: dict) -> str:
         full += f"（有基线时 ≥ {mult:g} 倍基线）"
         if seconds:
             density += f"（有基线时 ≥ {mult / 2:g} 倍基线）"
-    lines = [f"日间 {d['window_seconds']:g} 秒窗", full, density]
-    window = str(sch.get("sleep_window", "off"))
-    if "-" in window:
-        clocks = [_shift_clock(t, 8 - float(sch.get("tz_offset_hours", 8))) for t in window.split("-")]
-        lines.append(f"北京时间 {'～'.join(clocks)} 金额门槛 ×{d['night_multiplier']:g}")
+    lines = [f"{d['window_seconds']:g} 秒窗", full, density]
     lines.append(f"覆盖不足时仅走完整金额路径；低于平息线满 {d['quiet_seconds']:g} 秒结束")
     return "\n".join(lines)
+
+
+def msg_interrupted(count: int) -> str:
+    return "\n".join([
+        "⚠️ *未收口事件已中断*",
+        md(f"{_bj_time(time.time())} 北京时间（UTC+8）"),
+        md(f"上次有 {count} 个事件因进程中断结束"),
+        "/events 查看这些事件",
+    ])
+
+
+def command_verb(text: str) -> str:
+    stripped = text.strip()
+    if not stripped.startswith("/"):
+        return ""
+    return stripped.split(None, 1)[0].partition("@")[0].lower()
+
+
+def msg_restart_ack() -> str:
+    return "\n".join([
+        "♻️ *正在重新启动*",
+        "已清除启动限额。进程退出后会重新拉起，并恢复交易所连接。",
+    ])
+
+
+def msg_paused_hint() -> str:
+    return "\n".join([
+        "当前已暂停交易所连接。",
+        "发送 /restart 会清除限额并重新启动。",
+    ])
+
+
+def msg_start_held(recent: int, window_s: float, *, commands: bool = True) -> str:
+    minutes = max(1, int(round(window_s / 60)))
+    action = "发送 /restart 会清除限额并重新启动。" if commands else "当前命令通道关闭，需在服务器上结束该进程后再启动。"
+    return "\n".join([
+        "🛑 *连续启动已暂停*",
+        md(f"{_bj_time(time.time())} 北京时间（UTC+8）"),
+        md(f"{minutes} 分钟内已启动 {recent} 次，本次不再请求交易所"),
+        action,
+    ])
 
 
 def msg_start(
@@ -660,7 +699,7 @@ def msg_event_open(ev: Event, window_s: float, *, tz_offset_hours: float = 8.0) 
     reason = "密度路径" if density else "完整金额路径"
     d = (a.get("rules") or {}).get("detection", {})
     if "min_total_usd" in d:
-        threshold = d["min_total_usd"] * (d["night_multiplier"] if ev.is_night_mode else 1)
+        threshold = d["min_total_usd"]
         reason += f"，金额门槛 {fmt_usd(threshold / 2 if density else threshold)}"
     side = "多单" if ev.long >= ev.short else "空单"
     share = max(ev.long, ev.short) / ev.total if ev.total else 0
@@ -815,12 +854,7 @@ def msg_morning_report(r: dict, tz_offset_hours: float = 8.0, is_auto: bool = Fa
 def msg_status(det: BtcPulseDetector, state: MarketState, now: float | None = None) -> str:
     now_ts = time.time() if now is None else now
     det.window.expire(now_ts)
-    eff_min, is_night = det.effective_min_usd(now_ts)
-    mode_str = (
-        f"🌙 睡眠降噪模式 (x{det.night_mult:g}{' · 静音' if det.night_mute else ''})"
-        if is_night
-        else "☀️ 日间常规模式"
-    )
+    eff_min = det.effective_min_usd(now_ts)
     uptime = _fmt_duration(now_ts - det.started)
     w = det.window
     flow_5m = state.klines.window_flow(5, now_ts)
@@ -898,6 +932,13 @@ def msg_status(det: BtcPulseDetector, state: MarketState, now: float | None = No
         else:
             detail = "本库无回执"
         receipts.append(md(f"• {title} · {detail}"))
+    notice = det.db.get_settings(prefix="event.delivery.").get("event.delivery.latest", "")
+    event_id, kind, status = (notice.rsplit(" ", 2) + ["", "", ""])[:3]
+    kind_name = {"open": "开仓", "close": "收口", "retest": "复测"}.get(kind)
+    if kind_name and status:
+        event_notice = f"{event_id} {kind_name} · {states.get(status, '状态未知')}"
+    else:
+        event_notice = "本库无回执"
     rejected = {f"{venue} {reason}": count for (venue, reason), count in det.rejected_liqs.items()}
     rejected.update({f"OKX {key}": count for key, count in state.okx_parse_issues.items()})
     diagnosis = " · ".join(f"{key} {count} 条" for key, count in rejected.items())
@@ -924,7 +965,7 @@ def msg_status(det: BtcPulseDetector, state: MarketState, now: float | None = No
 
     lines = [
         f"📊 *{md('BTCTrace 实时面板')}*",
-        f"⏱ {md(_bj_time(now_ts) + " 北京时间（UTC+8）")} · {md(mode_str)}",
+        f"⏱ {md(_bj_time(now_ts) + " 北京时间（UTC+8）")}",
         "",
         md("进行中事件 · " + ev_str),
         *([_event_id(det.event.id)] if det.event else []),
@@ -941,7 +982,7 @@ def msg_status(det: BtcPulseDetector, state: MarketState, now: float | None = No
         "⚙️ *检测参数*",
         *[md(f"• 自定义 · {_param_label(key)} {_display_param(key, params[key], det.tz_offset)}")
           for key in sorted(det.overrides)],
-        f"• {md('当前完整金额门槛')}: *{md(fmt_usd(eff_min))}* \\({md(f'日间基础 {fmt_usd(det.min_total)} · 平息线 {fmt_usd(det.end_usd_for(is_night))}')}\\)",
+        f"• {md('当前完整金额门槛')}: *{md(fmt_usd(eff_min))}* \\({md(f'平息线 {fmt_usd(det.end_usd_for())}')}\\)",
         f"• {md('触发路径')}: {md(msg_rule_summary(det.cfg['detection'], det.cfg['schedule']))}",
         f"• {md('定时安排')}: {md(f'睡前 {_shift_clock(det.bedtime_time, 8 - det.tz_offset)} · 晨报 {_shift_clock(det.morning_time, 8 - det.tz_offset)} (回看 {det.lookback_hours:g}h)')}",
         f"• {md('收口复测')}: {md(fmt_param_value('retest_minutes', params['retest_minutes']))}",
@@ -950,6 +991,7 @@ def msg_status(det: BtcPulseDetector, state: MarketState, now: float | None = No
         f"• {md('运行时长')}: `{_md_code(uptime)}` · {md('本次运行收到强平记录')}: `{det.msg_count}`",
         f"• {md('最近检测')}: {md(_bj_time(det.last_tick) if det.last_tick else '等待首轮')}",
         "定时报告投递", *receipts,
+        md("最近事件通知 · " + event_notice),
         f"• {md('资源占用')}: {md(format_process_stats())}",
         f"• {md('REST 退避状态')}: {md(safety_str)}",
         f"• {md('强平流连接')}: {md(' ｜ '.join(coverage_text))}",
@@ -992,8 +1034,7 @@ def msg_readme() -> str:
 
 
 def _param_label(key: str) -> str:
-    labels = {"bedtime_report_time": "体检时间", "morning_report_time": "晨报时间",
-              "sleep_window": "夜间降噪时段", "night_mute_alerts": "夜间事件通知静音"}
+    labels = {"bedtime_report_time": "体检时间", "morning_report_time": "晨报时间"}
     return labels.get(key) or resolve_param_key(key).label
 
 
@@ -1005,7 +1046,7 @@ def _shift_schedule(value: str, hours: float) -> str:
 
 
 def _display_param(key: str, value, offset: float) -> str:
-    if key in ("bedtime_report_time", "morning_report_time", "sleep_window"):
+    if key in ("bedtime_report_time", "morning_report_time"):
         if value == "off":
             return "关闭"
         return _shift_schedule(value, 8 - offset) + "（UTC+8）"
@@ -1023,6 +1064,7 @@ def msg_help() -> str:
         f"• `/events` — {md('查看最近 1～15 次事件及结果，默认 5 次')}",
         f"• `/set <参数> <数值>` — {md('保存自定义参数')}",
         f"• `/reset [参数]` — {md('恢复指定项；省略参数恢复全部自定义项')}",
+        f"• `/restart` — {md('清除启动限额并重新启动；暂停交易所连接时用它恢复')}",
         "",
         f"⚙️ *{md('常用可调参数 (括号为简写)')}*",
     ]
@@ -1038,8 +1080,8 @@ def msg_help() -> str:
     lines.extend([
         "",
         f"💡 *{md('常用调参示例')}*",
-        "• `/set usd 350k night_mult 3x`",
-        "• `/set bedtime 01:00 morning 07:00 sleep 01:30-07:00`",
+        "• `/set usd 350k`",
+        "• `/set bedtime 01:00 morning 07:00`",
         "• `/set density 8 mult 0`",
         "• `/set retest 15` 或 `/reset retest`",
         "• `/reset usd` 或 `/reset`",
@@ -1069,6 +1111,8 @@ def handle_telegram_command(
         return None
     cmd = cmd_raw.lower()
 
+    if cmd == "/restart":
+        return msg_restart_ack()
     if cmd in ("/help", "/start"):
         return msg_help()
     if cmd in ("/readme", "/about"):
@@ -1110,21 +1154,25 @@ def handle_telegram_command(
         if not args_str:
             return "\n".join([
                 f"ℹ️ *{md('用法')}:* `/set <参数> <数值> ...`",
-                f"{md('示例')}: `/set usd 400k night_mult 2.5x`",
+                f"{md('示例')}: `/set usd 400k`",
                 f"{md('当前规则')}: {md(msg_rule_summary(det.cfg['detection'], det.cfg['schedule']))}",
                 md("发送 /help 查看所有参数名与格式。"),
             ])
         try:
-            updates = parse_set_args(args_str)
+            updates, retired = parse_set_args(args_str)
             for key, value in updates.items():
                 if resolve_param_key(key).kind in ("hhmm", "hhmm_range"):
                     updates[key] = _shift_schedule(value, det.tz_offset - 8)
-            changes = det.apply_params(updates, persist=True, now=now)
+            if retired:
+                det.drop_retired_params()
+            changes = det.apply_params(updates, persist=True, now=now) if updates else {}
         except ValueError as e:
             return md(f"参数错误 · {str(e)[:180]}")
         except sqlite3.Error:
             log.exception("failed to persist Telegram parameters")
             return md("保存状态未确认，请用 /status 核对当前运行值。")
+        if retired and not changes:
+            return "夜间降噪和夜间静音已取消，相关保存值已删除。"
         lines = ["✅ *自定义参数已更新并保存*"]
         for key, (old, new) in changes.items():
             change = _display_param(key, new, det.tz_offset)
@@ -1137,13 +1185,22 @@ def handle_telegram_command(
             lines.append("新时长适用于后续启动的复测。")
         if {"bedtime_report_time", "morning_report_time"} & changes.keys():
             lines.append("对应报告按新时间重新判断当日排程。")
+        if retired:
+            lines.append("夜间降噪和夜间静音已取消，相关保存值已删除。")
         return "\n".join(lines)
 
     if cmd == "/reset":
         all_params = not args_str or args_str.lower() == "all"
         before = set(det.overrides)
         try:
-            keys = None if all_params else [resolve_param_key(tok).key for tok in args_str.split()]
+            retired = [] if all_params else [tok for tok in args_str.split() if retired_param_name(tok)]
+            if retired:
+                det.drop_retired_params()
+            if not all_params and retired and len(retired) == len(args_str.split()):
+                return "夜间降噪和夜间静音已取消，相关保存值已删除。"
+            keys = None if all_params else [
+                resolve_param_key(tok).key for tok in args_str.split() if not retired_param_name(tok)
+            ]
             changes = det.reset_params(keys=keys, persist=True, now=now)
         except ValueError as e:
             return md(f"参数错误 · {str(e)[:180]}")
@@ -1157,6 +1214,8 @@ def handle_telegram_command(
                 lines.append(md(f"• {_param_label(key)} · {_display_param(key, old, det.tz_offset)} → {value}"))
             elif key in before:
                 lines.append(md(f"• {_param_label(key)} · 已取消覆盖，仍为 {value}"))
+        if retired:
+            lines.append("夜间降噪和夜间静音已取消，相关保存值已删除。")
         if not lines:
             return "所选参数均已采用配置文件值，无需恢复。"
         if "retest_minutes" in before and "retest_minutes" in changes:

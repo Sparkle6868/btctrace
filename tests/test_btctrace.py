@@ -1,6 +1,8 @@
 import asyncio
 import io
 import json
+import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -504,6 +506,57 @@ class TestEventEvidenceAndRetest(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_event_notice_receipt_is_status_visible_and_unknown_is_not_resent(self) -> None:
+        t = 1_700_000_040.0
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(str(Path(tmp) / "notice.db"))
+            cfg["schedule"]["sleep_window"] = "off"
+            db = db_mod.Database(cfg["storage"]["path"])
+            state = col.MarketState()
+
+            class Notifier:
+                def __init__(self) -> None:
+                    self.pending = []
+
+                def send(self, text: str):
+                    fut = tg.Future()
+                    self.pending.append(fut)
+                    return fut
+
+            notifier = Notifier()
+            try:
+                det = az.BtcPulseDetector(cfg, db, state, notifier=notifier)
+                det.on_liq(col.Liq(t, t, "BTCUSDT", "USDT", "LONG", 60_000, 30, 1_800_000))
+                det.tick(t)
+                self.assertEqual(len(notifier.pending), 1)
+                self.assertTrue(db.get_settings()["event.delivery.latest"].endswith("open sending"))
+                notifier.pending[0].set_result("sent")
+                latest = db.get_settings()["event.delivery.latest"]
+                self.assertTrue(latest.endswith("open sent"))
+                status = tg.msg_status(det, state, now=t)
+                self.assertIn("最近事件通知", status)
+                self.assertIn("开仓", status)
+                self.assertIn("已确认发送", status)
+
+                det.tick(t + 90)
+                self.assertIsNone(det.event)
+                self.assertEqual(len(notifier.pending), 2)
+                notifier.pending[1].set_result("unknown")
+                self.assertTrue(db.get_settings()["event.delivery.latest"].endswith("close unknown"))
+                det.tick(t + 150)
+                self.assertEqual(len(notifier.pending), 2)
+
+                db.begin_event_notice("older", "open")
+                db.begin_event_notice("newer", "retest")
+                db.finish_event_notice("older", "open", "sent")
+                self.assertTrue(db.get_settings()["event.delivery.latest"].endswith("retest sending"))
+                db.recover_event_notices()
+                self.assertEqual(db.get_settings()["event.delivery.latest"], "newer retest unknown")
+                db.finish_event_notice("newer", "retest", "sent")
+                self.assertEqual(db.get_settings()["event.delivery.latest"], "newer retest unknown")
+            finally:
+                db.close()
+
     def test_retest_timeout_break_and_gap(self) -> None:
         start = 1_700_000_040
         spec = {"status": "pending", "start_ts": start, "deadline_ts": start + 120,
@@ -892,16 +945,15 @@ class TestScheduleSleepWindowAndDetector(unittest.TestCase):
         self.assertFalse(cfg_mod.is_in_time_window(_ts_utc8(2026, 11, 25, 7, 0), "23:30-07:00", 8.0))
 
     def test_day_vs_night_threshold_and_pulse_density_trigger(self) -> None:
-        # 14:00 UTC+8 -> daytime min $1.5M
         t_day = _ts_utc8(2026, 11, 25, 14, 0)
-        # 03:00 UTC+8 -> night mode min $4.5M (3.0x)
         t_night = _ts_utc8(2026, 11, 25, 3, 0)
 
         self.det.on_liq(col.Liq(t_night, t_night, "BTCUSDT", "USDT", "LONG", 60000.0, 25.0, 1_500_000.0))
         self.det.tick(t_night)
-        self.assertIsNone(self.det.event)  # $1.5M < $4.5M at night
+        self.assertIsNotNone(self.det.event)
+        self.det.tick(t_night + 120)
+        self.assertIsNone(self.det.event)
 
-        # Clear window by advancing 120s into daytime
         self.det.tick(t_day)
         self.assertEqual(self.det.window.total, 0.0)
 
@@ -1143,6 +1195,228 @@ with patch.object(b, "load_config", return_value=cfg), patch.object(b, "make_not
         self.assertIn("injected detection fault", result.stderr)
         self.assertIn("shutdown complete", result.stderr)
 
+    def test_start_budget_blocks_after_the_window_fills(self) -> None:
+        now = 1_700_000_000.0
+        self.assertTrue(bt.admit_service_start(self.db, now=now, limit=0, window_s=600).allowed)
+        for _ in range(3):
+            admitted = bt.admit_service_start(self.db, now=now, limit=3, window_s=600)
+            self.assertTrue(admitted.allowed)
+            now += 5
+        blocked = bt.admit_service_start(self.db, now=now, limit=3, window_s=600)
+        self.assertFalse(blocked.allowed)
+        self.assertEqual(blocked.recent, 3)
+        self.db.set_settings({"service.starts": "not-json"})
+        recovered = bt.admit_service_start(self.db, now=now, limit=3, window_s=600)
+        self.assertTrue(recovered.allowed)
+        self.assertTrue(bt.admit_service_start(self.db, now=now + 601, limit=3, window_s=600).allowed)
+
+    async def test_restart_limit_holds_without_warmup_and_reports_interrupt(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = str(Path(tmp.name) / "hold.db")
+        cfg = _make_cfg(path)
+        cfg["safety"]["start_limit_count"] = 1
+        cfg["safety"]["start_limit_window_seconds"] = 600
+        cfg["telegram"]["notify_on_start"] = False
+        cfg["telegram"]["commands_enabled"] = False
+        db = db_mod.Database(path)
+        db.conn.execute(
+            "INSERT INTO events(id, started_at, status) VALUES('open-1', ?, 'open')",
+            (1_700_000_000,),
+        )
+        db.conn.commit()
+        bt.admit_service_start(db, now=time.time(), limit=1, window_s=600)
+        db.close()
+        sent = []
+
+        class Notifier:
+            timeout = 2
+
+            def send(self, text):
+                sent.append(text)
+                fut = tg.Future()
+                fut.set_result("sent")
+                return fut
+
+            def close(self, timeout=8):
+                return None
+
+        async def awaken(stop):
+            stop.set()
+
+        async def no_shutdown(self):
+            return None
+
+        with mock.patch.object(bt, "make_notifier", return_value=Notifier()), \
+             mock.patch.object(bt, "allow_start_notify", return_value=False), \
+             mock.patch.object(bt, "_wait_for_shutdown", awaken), \
+             mock.patch("asyncio.BaseEventLoop.shutdown_default_executor", no_shutdown), \
+             mock.patch.object(bt.MarketCollector, "warmup", side_effect=AssertionError("warmup")):
+            await bt.run(cfg, simulate=False)
+
+        self.assertEqual([text for text in sent if "未收口事件已中断" in text or "本次不再请求交易所" in text], sent)
+        self.assertIn("未收口事件已中断", sent[0])
+        self.assertIn("本次不再请求交易所", sent[1])
+        saved = db_mod.Database(path)
+        self.addCleanup(saved.close)
+        self.assertNotIn("service.starts", saved.get_settings())
+        self.assertEqual(saved.find_events("open-1")[0]["status"], "interrupted")
+
+    def test_restart_command_clears_the_start_limit(self) -> None:
+        self.assertEqual(tg.command_verb("/restart@BTCTraceBot"), "/restart")
+        self.assertIn("/restart", tg.msg_help())
+        self.assertIn("正在重新启动", tg.handle_telegram_command(self.det, "/restart", "1"))
+        self.assertIn("/restart", tg.msg_paused_hint())
+        stop = asyncio.Event()
+
+        class Loop:
+            def call_soon_threadsafe(self, fn):
+                fn()
+
+        class Note:
+            def send(self, text):
+                self.text = text
+                fut = tg.Future()
+                fut.set_result("sent")
+                return fut
+
+        note = Note()
+        bt.admit_service_start(self.db, now=time.time(), limit=1, window_s=600)
+        bt.request_service_restart(self.db, Loop(), stop, note)
+        self.assertTrue(stop.is_set())
+        self.assertNotIn("service.starts", self.db.get_settings())
+        self.assertIn("正在重新启动", note.text)
+
+    async def test_paused_process_restarts_from_telegram_without_warmup(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = str(Path(tmp.name) / "restart.db")
+        cfg = _make_cfg(path)
+        cfg["safety"]["start_limit_count"] = 1
+        cfg["safety"]["start_limit_window_seconds"] = 600
+        cfg["telegram"]["commands_enabled"] = True
+        db = db_mod.Database(path)
+        bt.admit_service_start(db, now=time.time(), limit=1, window_s=600)
+        db.close()
+        sent = []
+        captured = {}
+
+        class Notifier:
+            timeout = 2
+
+            def send(self, text):
+                sent.append(text)
+                fut = tg.Future()
+                fut.set_result("sent")
+                return fut
+
+            def close(self, timeout=8):
+                return None
+
+        class Poller:
+            def start(self):
+                return None
+
+            def close(self, timeout=0.5):
+                return None
+
+        def factory(cfg, notifier, on_command):
+            captured["fn"] = on_command
+            return Poller()
+
+        async def drive(stop):
+            captured["fn"]("/check", "1", "9")
+            self.assertFalse(stop.is_set())
+            captured["fn"]("/restart@bot", "1", "9")
+            await asyncio.wait_for(stop.wait(), 1)
+
+        async def no_shutdown(self):
+            return None
+
+        with mock.patch.object(bt, "make_notifier", return_value=Notifier()), \
+             mock.patch.object(bt, "make_command_poller", factory), \
+             mock.patch.object(bt, "_wait_for_shutdown", drive), \
+             mock.patch("asyncio.BaseEventLoop.shutdown_default_executor", no_shutdown), \
+             mock.patch.object(bt.MarketCollector, "warmup", side_effect=AssertionError("warmup")):
+            await bt.run(cfg, simulate=False)
+
+        self.assertTrue(any("发送 /restart" in text for text in sent))
+        self.assertTrue(any("当前已暂停交易所连接" in text for text in sent))
+        self.assertTrue(any("正在重新启动" in text for text in sent))
+        saved = db_mod.Database(path)
+        self.addCleanup(saved.close)
+        self.assertNotIn("service.starts", saved.get_settings())
+
+    async def test_manual_start_resets_budget_and_interrupt_precedes_warmup(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = str(Path(tmp.name) / "manual.db")
+        cfg = _make_cfg(path)
+        cfg["safety"]["start_limit_count"] = 1
+        cfg["safety"]["start_limit_window_seconds"] = 600
+        cfg["telegram"]["notify_on_start"] = False
+        cfg["telegram"]["commands_enabled"] = False
+        db = db_mod.Database(path)
+        db.conn.execute(
+            "INSERT INTO events(id, started_at, status) VALUES('open-2', ?, 'open')",
+            (1_700_000_000,),
+        )
+        db.conn.commit()
+        bt.admit_service_start(db, now=time.time(), limit=1, window_s=600)
+        db.close()
+        order = []
+
+        class Notifier:
+            timeout = 2
+
+            def send(self, text):
+                order.append(text)
+                fut = tg.Future()
+                fut.set_result("sent")
+                return fut
+
+            def close(self, timeout=8):
+                return None
+
+        def warmup(self, db=None, hours_kline=8):
+            order.append("warmup")
+            return {"klines": 0, "oi_hours": 0, "ls_points": 0, "cb_points": 0, "errors": []}
+
+        async def idle(*args, **kwargs):
+            await asyncio.Event().wait()
+
+        async def stop_soon(tasks, stop):
+            stop.set()
+
+        async def no_shutdown(self):
+            return None
+
+        previous = os.environ.get("BTCTRACE_MANUAL_START")
+        os.environ["BTCTRACE_MANUAL_START"] = "1"
+        try:
+            with mock.patch.object(bt, "make_notifier", return_value=Notifier()), \
+                 mock.patch.object(bt, "allow_start_notify", return_value=False), \
+                 mock.patch.object(bt, "supervise", stop_soon), \
+                 mock.patch.object(bt, "ticker", idle), \
+                 mock.patch.object(bt.MarketCollector, "warmup", warmup), \
+                 mock.patch.object(bt.MarketCollector, "ws_stream_loop", idle), \
+                 mock.patch.object(bt.MarketCollector, "ws_bybit_loop", idle), \
+                 mock.patch.object(bt.MarketCollector, "ws_okx_loop", idle), \
+                 mock.patch.object(bt.MarketCollector, "rest_poll_loop", idle), \
+                 mock.patch.object(bt.DailyScheduler, "poll", idle), \
+                 mock.patch.object(az.BtcPulseDetector, "recover_retest_loop", idle), \
+                 mock.patch("asyncio.BaseEventLoop.shutdown_default_executor", no_shutdown):
+                await bt.run(cfg, simulate=False)
+        finally:
+            if previous is None:
+                os.environ.pop("BTCTRACE_MANUAL_START", None)
+            else:
+                os.environ["BTCTRACE_MANUAL_START"] = previous
+
+        notice = next(i for i, item in enumerate(order) if isinstance(item, str) and "未收口事件已中断" in item)
+        self.assertLess(notice, order.index("warmup"))
+        self.assertNotIn("本次不再请求交易所", "".join(item for item in order if isinstance(item, str)))
+
 
 class TestTelegramCommandsAndHygiene(unittest.TestCase):
     def setUp(self) -> None:
@@ -1222,15 +1496,27 @@ class TestTelegramCommandsAndHygiene(unittest.TestCase):
 
         set_msg = tg.handle_telegram_command(
             self.det,
-            "/set usd 300k night_mult 2.5x bedtime 01:15 sleep 01:30-07:30",
+            "/set usd 300k bedtime 01:15",
             "123",
             now=now,
         )
         self.assertIn("参数已更新", set_msg)
         self.assertEqual(self.det.min_total, 300_000.0)
-        self.assertEqual(self.det.night_mult, 2.5)
         self.assertEqual(self.det.bedtime_time, "01:15")
-        self.assertEqual(self.det.sleep_window, "01:30-07:30")
+        self.db.set_settings({
+            "param.night_multiplier": "3.0",
+            "param.sleep_window": '"01:30-07:00"',
+            "param.night_mute_alerts": "false",
+        })
+        for text in ("/set night_mult 2.5x", "/set sleep 01:30-07:00", "/reset night_mute"):
+            reply = tg.handle_telegram_command(self.det, text, "123", now=now)
+            self.assertIn("已取消", reply)
+            self.assertNotIn("未知参数", reply)
+        self.assertEqual(self.db.get_settings(prefix="param.night"), {})
+        self.assertEqual(self.db.get_settings(prefix="param.sleep"), {})
+        removed = self.det.load_persisted_params()
+        self.assertIn("min_total_usd", removed)
+        self.assertNotIn("param.night_mute_alerts", self.db.get_settings(prefix="param."))
 
         # Persistence across fresh detector
         det2 = az.BtcPulseDetector(_make_cfg(self.db_path), self.db, self.state)
@@ -1656,6 +1942,107 @@ class TestMultiExchangeAndSafetyNet(unittest.TestCase):
             finally:
                 det.shutdown()
                 db.close()
+
+
+class TestReadOnlyCliWhileServiceRuns(unittest.TestCase):
+    def _cfg(self, path: Path):
+        cfg = _make_cfg(str(path))
+        cfg["safety"]["enable_singleton_lock"] = True
+        return cfg
+
+    def _count(self, path: Path, table: str) -> int:
+        db = db_mod.Database(str(path))
+        try:
+            return db.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        finally:
+            db.close()
+
+    def test_readonly_database_rejects_writes_and_replays_stored_oi(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "stored.db"
+        db = db_mod.Database(str(path))
+        start, end = 1_700_000_000, 1_700_000_060
+        db.upsert_metric_1m({
+            "minute_ts": start, "oi_usdt_btc": 100.0, "usdt_funding_pct": 0.01,
+            "global_ls_usdt": 1.2, "coinbase_premium_cg_pct": 0.02, "usdt_close": 60_000.0,
+        })
+        db.upsert_metric_1m({"minute_ts": end, "oi_usdt_btc": 110.0, "usdt_close": 60_100.0})
+        db.close()
+        missing = Path(tmp.name) / "missing.db"
+        with self.assertRaises(FileNotFoundError):
+            db_mod.Database(str(missing), readonly=True)
+        self.assertFalse(missing.exists())
+        ro = db_mod.Database(str(path), readonly=True)
+        self.addCleanup(ro.close)
+        with self.assertRaises(sqlite3.OperationalError):
+            ro.upsert_metric_1m({"minute_ts": end + 60, "oi_usdt_btc": 1.0})
+        state = col.MarketState()
+        az.hydrate_state_from_metrics(state, ro, start, end)
+        delta = state.compare_contract_oi(start, end)
+        self.assertAlmostEqual(delta["change_pct"], 10.0)
+        self.assertEqual(state.quotes_at(end)["usdt_funding_pct"], 0.01)
+
+    def test_running_service_blocks_exchange_warmup(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "live.db"
+        cfg = self._cfg(path)
+        db = db_mod.Database(str(path))
+        now = int(time.time()) // 60 * 60
+        db.upsert_metric_1m({"minute_ts": now - 120, "spot_delta_usd": 10.0, "perp_delta_usd": -5.0, "usdt_close": 60_000.0})
+        db.upsert_metric_1m({"minute_ts": now - 60, "spot_delta_usd": 12.0, "perp_delta_usd": -4.0, "usdt_close": 60_010.0})
+        db.close()
+        metrics_before = self._count(path, "btc_metrics_1m")
+        feeds_before = self._count(path, "feed_intervals")
+        script = (
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import btctrace as bt\n"
+            "handle = bt._acquire_singleton_lock(Path(sys.argv[2]))\n"
+            "print('held', flush=True)\n"
+            "time.sleep(20)\n"
+            "bt._release_singleton_lock(handle)\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-B", "-c", script, str(ROOT), str(path.with_suffix(".lock"))],
+            stdout=subprocess.PIPE, text=True,
+        )
+        try:
+            self.assertEqual(proc.stdout.readline().strip(), "held")
+            with mock.patch.object(bt.MarketCollector, "warmup", side_effect=AssertionError("warmup")):
+                check_out = io.StringIO()
+                night_out = io.StringIO()
+                with mock.patch("sys.stdout", check_out):
+                    self.assertEqual(bt.cmd_check(cfg), 0)
+                with mock.patch("sys.stdout", night_out):
+                    self.assertEqual(bt.cmd_night(cfg, 6), 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            proc.stdout.close()
+        self.assertIn("只读取已保存的数据", check_out.getvalue())
+        self.assertIn("只读取已保存的数据", night_out.getvalue())
+        self.assertIn("风险", check_out.getvalue())
+        self.assertIn("复盘", night_out.getvalue())
+        self.assertEqual(self._count(path, "btc_metrics_1m"), metrics_before)
+        self.assertEqual(self._count(path, "feed_intervals"), feeds_before)
+
+    def test_idle_check_still_warms_up(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "idle.db"
+        cfg = self._cfg(path)
+        db_mod.Database(str(path)).close()
+        with mock.patch.object(
+            bt.MarketCollector, "warmup",
+            return_value={"klines": 0, "oi_hours": 0, "ls_points": 0, "cb_points": 0, "errors": []},
+        ) as warm, mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(bt.cmd_check(cfg), 0)
+            self.assertEqual(bt.cmd_night(cfg, 1), 0)
+        self.assertEqual(warm.call_count, 2)
 
 
 if __name__ == "__main__":
