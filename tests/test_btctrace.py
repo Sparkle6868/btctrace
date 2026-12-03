@@ -402,7 +402,10 @@ class TestEventEvidenceAndRetest(unittest.TestCase):
                 self.assertEqual(len(db.get_timeline(event.id)), 9)
                 self.assertTrue(all(row["arrival"] is not None for row in db.get_timeline(event.id)))
                 self.assertEqual(len(db.get_liquidations_range(0, now + 6)), 13)
-                self.assertIn("触发至收口 86s", tg.msg_event_close(event, "closed"))
+                close_card = tg._plain(tg.msg_event_close(event, "closed"))
+                self.assertIn("触发至收口 86s", close_card)
+                self.assertIn("较触发增加 $100.0K", close_card)
+                self.assertIn("视窗峰值", close_card)
             finally:
                 db.close()
 
@@ -501,6 +504,7 @@ class TestEventEvidenceAndRetest(unittest.TestCase):
                 self.assertIn(tg._bj_time(t + 3), tg._plain(messages[-1]))
                 self.assertIn(tg._bj_time(saved["retest"]["result_ts"]), tg._plain(messages[-1]))
                 self.assertIn("Binance BTCUSDT 本事件多单强平带", messages[-1])
+                self.assertIn("结果分钟 · 低点 $60,000 ｜ 收盘 $60,030", tg._plain(messages[-1]))
                 self.assertEqual(db.pending_retests(), [])
                 db.upsert_metrics_bulk({
                     "minute_ts": start + i * 60, "usdt_low": 59_940, "usdt_high": 60_100,
@@ -1939,6 +1943,8 @@ class TestMultiExchangeAndSafetyNet(unittest.TestCase):
                 open_txt = tg.msg_event_open(det.event, det.window_s)
                 self.assertIn("完整金额路径", open_txt)
                 self.assertIn("观测到 3 所", open_txt)
+                self.assertIn("Binance $900.0K · Bybit $600.0K · OKX $480.0K", tg._plain(open_txt))
+                self.assertIn("⚖️ 强平金额占比", open_txt)
                 self.assertNotIn("VPS 接收时间顺序", open_txt)
                 self.assertIn("本事件强平密集带", open_txt)
                 self.assertIn("衰竭评分", open_txt)
