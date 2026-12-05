@@ -698,113 +698,86 @@ def _venue_amounts(ev: Event) -> str:
     observed = sorted(((name, usd) for name, usd in amounts if usd > 0),
                       key=lambda item: item[1], reverse=True)
     if not observed:
-        return "🏛 分所金额 · 无可用记录"
+        return "🏛 分所金额：无可用记录"
     values = " · ".join(f"{name} {fmt_usd(usd)}" for name, usd in observed)
-    return md(f"🏛 分所金额（观测到 {len(observed)} 所）· {values}")
+    return md(f"🏛 分所金额（{len(observed)} 所）：{values}")
 
 
 def _event_distribution(ev: Event) -> list[str]:
     lines = []
     if ev.total:
-        lines.append(md(f"⚖️ 强平金额占比 · 多单 {ev.long / ev.total:.0%} ｜ 空单 {ev.short / ev.total:.0%}"))
+        lines.append(md(f"⚖️ 强平金额占比：多单 {ev.long / ev.total:.0%} · 空单 {ev.short / ev.total:.0%}"))
     lines.append(_venue_amounts(ev))
     return lines
 
 
-def _event_analysis_lines(ev: Event) -> list[str]:
+def _event_analysis_lines(ev: Event, *, opening: bool) -> list[str]:
     a = ev.analysis or {}
-    c = ev.cluster or {}
     lines = []
     if a.get("score") is not None:
         score = f"衰竭评分 {a['score']:.0f}/100"
-        lines.append(f"🎯 *{md(a.get('badge') or '强平衰竭')}* · {md(score)}")
+        lines.append(f"*{md(a.get('badge') or '强平衰竭')}* · {md(score)}")
         if a.get("resonance_tag"):
             lines[-1] += " · " + md(a["resonance_tag"])
-    if c.get("price_low") is not None and c.get("price_high") is not None:
-        price_range = f"{_fmt_price(c['price_low'])}～{_fmt_price(c['price_high'])}"
-        ref = a.get("price_now")
-        suffix = md(f"（分钟收盘参考价 {_fmt_price(ref)}）") if ref is not None else ""
-        lines.append(f"📍 强平价格区间 · *{md(price_range)}*{suffix}")
-    if c.get("cluster_low") is not None:
-        lines.append("🧱 本事件强平密集带 · *" + md(_fmt_cluster(c)) + "*")
-
     magnets = a.get("magnets") or {}
     if magnets:
         hours = magnets.get("lookback_hours")
         window = f"（事件前 {hours:g}h）" if hours is not None else ""
-        lines.append(md("🧲 历史强平参考带" + window))
+        bands = []
         for key, side in (("upper_short", "上方空单"), ("lower_long", "下方多单")):
             band = magnets.get(key) or {}
             if band.get("available"):
-                detail = _fmt_cluster(band, "该侧样本金额")
+                detail = _fmt_cluster(band, "同侧金额")
             else:
                 detail = (band.get("reason") or "缺少价带样本").removeprefix(side)
-            lines.append(md(f"• {side} · {detail}"))
-    precursor = a.get("precursor") or {}
-    if precursor:
-        pre_score = precursor.get("score")
-        strength = {"强铺垫": "强", "中等铺垫": "中等", "偏弱铺垫": "弱"}.get(precursor.get("label"))
-        window = precursor.get("lookback_minutes")
-        period = f"前 {window:g} 分钟" if window is not None else "前"
-        rating = "不可评估" if pre_score is None else f"{pre_score:.2f}/1" + (f"（{strength}）" if strength else "")
-        lines.append(f"🌪 {md('事件首笔强平' + period + '的前兆强度')} · *{md(rating)}*")
-        coverage = precursor.get("coverage")
-        if coverage:
-            detail = (f"已收盘行情：现货 {coverage['spot_minutes']} 分钟、合约 {coverage['perp_minutes']} 分钟"
-                      f" · 可比持仓覆盖 {coverage['oi_markets']} 个合约")
-            lines.append("   " + md(detail))
-            total = len(precursor.get("candidates", []))
-            if total:
-                lines.append("   " + md(f"事件涉及 {total} 个合约，其中 {coverage['ranked_markets']} 个有足够数据评分"))
-        if precursor.get("hint"):
-            lines.append("   " + md(precursor["hint"]))
+            bands.append(f"{side} {detail}")
+        lines.append(md(f"🧲 历史强平带{window}：" + " · ".join(bands)))
+    if opening:
+        precursor = a.get("precursor") or {}
+        if precursor:
+            pre_score = precursor.get("score")
+            strength = {"强铺垫": "强", "中等铺垫": "中等", "偏弱铺垫": "弱"}.get(precursor.get("label"))
+            window = precursor.get("lookback_minutes")
+            period = f"前 {window:g} 分钟" if window is not None else "前"
+            rating = "不可评估" if pre_score is None else f"{pre_score:.2f}/1" + (f"（{strength}）" if strength else "")
+            lines.append(f"🌪 {md('前兆（首笔强平' + period + '）')}：*{md(rating)}*")
+    else:
+        oi_chg_btc = a.get("oi_change_btc")
+        oi_chg_pct = a.get("oi_change_pct")
+        oi = a.get("oi_evidence") or {}
+        if oi_chg_btc is not None and oi_chg_pct is not None:
+            venues = "+".join(dict.fromkeys(m["exchange"] for m in oi.get("markets", [])))
+            span = f" · {(oi['end_ts'] - oi['start_ts']) / 60:.1f}m" if oi.get("start_ts") is not None and oi.get("end_ts") is not None else ""
+            value = f"{oi_chg_btc:+,.0f} BTC ({oi_chg_pct:+.2f}%)"
+            lines.append(f"📊 {md('同口径 ΔOI')}：*{md(value)}* {md(venues + span)}")
+        elif "oi_evidence" in a:
+            lines.append(f"📊 {md('ΔOI 不可比 · 缺少及时同合约样本')}")
 
-    strongest = precursor.get("strongest")
-    if strongest:
-        venue = {"binance": "Binance", "bybit": "Bybit", "okx": "OKX"}.get(strongest["exchange"], strongest["exchange"])
-        lead = f"可评分合约中最强 · {venue} {strongest['symbol']}（{strongest['score']:.2f}/1）"
-        for key, label in (("price_pct", "价格"), ("oi_pct", "持仓")):
-            if strongest.get(key) is not None:
-                lead += f" · {label} {strongest[key]:+.2f}%"
-        lines.append("   " + md(lead))
-
-    oi_chg_btc = a.get("oi_change_btc")
-    oi_chg_pct = a.get("oi_change_pct")
-    oi = a.get("oi_evidence") or {}
-    if oi_chg_btc is not None and oi_chg_pct is not None:
-        venues = "+".join(dict.fromkeys(m["exchange"] for m in oi.get("markets", [])))
-        span = f" · {(oi['end_ts'] - oi['start_ts']) / 60:.1f}m" if oi.get("start_ts") is not None and oi.get("end_ts") is not None else ""
-        value = f"{oi_chg_btc:+,.0f} BTC ({oi_chg_pct:+.2f}%)"
-        lines.append(f"📊 {md('同口径 ΔOI')}: *{md(value)}* {md(venues + span)}")
-    elif "oi_evidence" in a:
-        lines.append(f"📊 {md('ΔOI 不可比 · 缺少及时同合约样本')}")
-
-    spot_d = a.get("spot_delta_5m")
-    perp_d = a.get("perp_delta_5m")
-    if spot_d is not None or perp_d is not None:
-        spot = fmt_net_usd(spot_d)
-        perp = fmt_net_usd(perp_d)
-        counts = f" · 分钟样本：现货 {a['spot_bars_5m']}、合约 {a['perp_bars_5m']}" if "spot_bars_5m" in a and "perp_bars_5m" in a else ""
-        lines.append(f"⚖️ {md('Binance 近约 5 分钟主动成交净额')}: {md(f'现货 {spot} · 合约 {perp}' + counts)}")
+        spot_d = a.get("spot_delta_5m")
+        perp_d = a.get("perp_delta_5m")
+        if spot_d is not None or perp_d is not None:
+            spot = fmt_net_usd(spot_d)
+            perp = fmt_net_usd(perp_d)
+            lines.append(md(f"⚖️ Binance 约 5 分钟主动成交：现货{spot} · 合约{perp}"))
+            if "spot_bars_5m" in a and "perp_bars_5m" in a:
+                lines.append(md(f"🔬 成交分钟样本：现货 {a['spot_bars_5m']} · 合约 {a['perp_bars_5m']}"))
 
     fr = a.get("funding_pct")
     gl = a.get("global_ls_usdt")
-    cb_p = a.get("cb_premium_pct")
-    meta_parts = []
-    if cb_p is not None:
-        basis_label = "（CoinGlass 口径）" if a.get("cb_premium_basis") else ""
-        meta_parts.append(f"Coinbase 溢价{basis_label} {cb_p:+.3f}%")
-    elif a.get("coinbase_premium_raw_pct") is not None:
-        meta_parts.append(f"Coinbase 原始 USD/USDT 价差 {a['coinbase_premium_raw_pct']:+.3f}%")
+    if not opening:
+        cb_p = a.get("cb_premium_pct")
+        if cb_p is not None:
+            basis_label = "（CoinGlass 口径）" if a.get("cb_premium_basis") else ""
+            lines.append(md(f"🌡 Coinbase 溢价{basis_label}：{cb_p:+.3f}%"))
+        elif a.get("coinbase_premium_raw_pct") is not None:
+            lines.append(md(f"🌡 Coinbase 原始 USD/USDT 价差：{a['coinbase_premium_raw_pct']:+.3f}%"))
     fx = a.get("usdt_usd_mid")
     if fx is not None and abs(fx - 1.0) >= 0.002:
-        meta_parts.append(f"USDT/USD {fx:.5f}")
+        lines.append(md(f"🌡 USDT/USD：{fx:.5f}"))
     if fr is not None:
-        meta_parts.append(f"Binance BTCUSDT 永续资金费率 {fr:+.4f}%")
+        lines.append(md(f"🌡 Binance BTCUSDT 永续资金费率：{fr:+.4f}%"))
     if gl is not None:
-        meta_parts.append(f"Binance 账户多空比 {gl:.2f}")
-    if meta_parts:
-        lines.append(f"🌡 {md('盘口情绪')}: {md(' · '.join(meta_parts))}")
+        lines.append(md(f"⚖️ Binance 账户多空比：{gl:.2f}"))
 
     return lines
 
@@ -815,10 +788,10 @@ def msg_event_open(ev: Event, window_s: float, *, tz_offset_hours: float = 8.0) 
     path = "密度路径" if density else "完整金额路径"
     lines = [
         f"🚨 *BTC 强平脉冲触发*（{path}）",
-        md(f"🕰 触发 {_bj_time(ev.triggered_at)}（北京时间 UTC+8）"), "",
-        f"💥 {md(f'{window_s:g} 秒视窗')} · *{md(fmt_usd(ev.trigger_total))}*",
+        md(f"🕰 触发：{_bj_time(ev.triggered_at)}（北京时间 UTC+8）"), "",
+        f"💥 {md(f'{window_s:g} 秒视窗')}：*{md(fmt_usd(ev.trigger_total))}*",
         *_event_distribution(ev), "",
-        *_event_analysis_lines(ev),
+        *_event_analysis_lines(ev, opening=True),
     ]
     if a.get("verdict") == "trend_danger" and a.get("advice"):
         lines.append("💡 " + md(a["advice"]))
@@ -832,26 +805,26 @@ def msg_event_close(ev: Event, status: str, *, tz_offset_hours: float = 8.0) -> 
     end_label = "收口" if closed else "中断"
     duration = ev.closed_at - ev.triggered_at
     lines = [
-        title, md(f"🕰 触发 {_bj_time(ev.triggered_at)}（北京时间 UTC+8）"),
-        md(f"🕰 {end_label} {_bj_time(ev.closed_at)} · 触发至{end_label} {duration:.0f}s"), "",
-        f"💰 累计强平 · *{md(fmt_usd(ev.total))}* · {md(f'{ev.n} 条记录')}",
+        title, md(f"🕰 触发：{_bj_time(ev.triggered_at)}（北京时间 UTC+8）"),
+        md(f"🕰 {end_label}：{_bj_time(ev.closed_at)} · 触发至{end_label} {duration:.0f}s"), "",
+        f"💰 累计强平：*{md(fmt_usd(ev.total))}* · {md(f'{ev.n} 条记录')}",
         md(f"📈 较触发增加 {fmt_usd(ev.total - ev.trigger_total)} · 视窗峰值 {fmt_usd(ev.peak)}"),
         *_event_distribution(ev), "",
-        *_event_analysis_lines(ev),
+        *_event_analysis_lines(ev, opening=False),
     ]
     quality = ev.analysis.get("flush_quality") or {}
     if closed and quality.get("badge"):
-        lines.extend(["", "🧪 出清评估 · *" + md(quality["badge"]) + "*"])
+        lines.extend(["", "🧪 出清评估：*" + md(quality["badge"]) + "*"])
         start_oi = quality.get("open_oi_change_pct")
         end_oi = quality.get("close_oi_change_pct")
         if start_oi is not None and end_oi is not None:
-            lines.append(md(f"📊 可比持仓相对事件前基准 · 触发时 {start_oi:+.2f}% → 收口时 {end_oi:+.2f}%"))
+            lines.append(md(f"📊 持仓较事件前基准：触发 {start_oi:+.2f}% → 收口 {end_oi:+.2f}%"))
         elif quality.get("note"):
             lines.append(md(quality["note"]))
     retest = ev.analysis.get("retest") or {}
     if retest.get("status") == "pending" and retest.get("deadline_ts") is not None:
-        lines.append(md(f"🔎 价带复测 · 计划观察至 {_bj_time(retest['deadline_ts'])}（北京时间 UTC+8）"))
-        lines.append("及时确认守住、受阻或越过极值时，按通知设置推送。")
+        lines.append(md(f"🔎 价带复测：计划观察至 {_bj_time(retest['deadline_ts'])}（北京时间 UTC+8）"))
+        lines.append("若及时确认守住、受阻或越过极值，按设置通知。")
     else:
         lines.append(md("🔎 " + (event_retest_label(retest) if retest else "本次未安排复测")))
     lines.extend(["", _event_id(ev.id)])
@@ -861,21 +834,21 @@ def msg_event_close(ev: Event, status: str, *, tz_offset_hours: float = 8.0) -> 
 def msg_event_retest(event_id: str, retest: dict, *, triggered_at: float | None = None) -> str:
     lines = [f"🔎 *{md('BTC 收口复测 · ' + event_retest_label(retest))}*"]
     if retest.get("result_ts") is not None:
-        stamp_label = "结果分钟收盘" if retest["status"] in ("held", "invalidated") else "观察结束"
-        lines.append(md(f"🕒 {stamp_label} · {_bj_time(retest['result_ts'])}（北京时间 UTC+8）"))
+        stamp_label = "判定分钟收盘" if retest["status"] in ("held", "invalidated") else "观察结束"
+        lines.append(md(f"🕒 {stamp_label}：{_bj_time(retest['result_ts'])}（北京时间 UTC+8）"))
     if triggered_at is not None:
-        lines.append(md(f"🔗 关联触发 · {_bj_time(triggered_at)}（UTC+8）"))
+        lines.append(md(f"🔗 关联触发：{_bj_time(triggered_at)}（UTC+8）"))
     if retest.get("side") in ("LONG", "SHORT") and retest.get("cluster_low") is not None:
         side = "多单" if retest["side"] == "LONG" else "空单"
         edge = "低点" if side == "多单" else "高点"
-        lines.extend(["", md(f"🧱 {retest['market']} 本事件{side}强平带 · {_fmt_price(retest['cluster_low'])}～{_fmt_price(retest['cluster_high'])}"),
-                      md(f"📍 同侧参考{edge} · {_fmt_price(retest['extreme'])}")])
+        lines.extend(["", md(f"🧱 {retest['market']} 本事件{side}强平带：{_fmt_price(retest['cluster_low'])}～{_fmt_price(retest['cluster_high'])}"),
+                      md(f"📍 同侧参考{edge}：{_fmt_price(retest['extreme'])}")])
         bars = retest.get("bars") or []
         if bars and retest.get("result_ts") is not None and bars[-1].get("end_ts") == retest["result_ts"]:
             bar = bars[-1]
             touch = bar.get("low" if side == "多单" else "high")
             if touch is not None and bar.get("close") is not None:
-                lines.append(md(f"🕯 结果分钟 · {edge} {_fmt_price(touch)} ｜ 收盘 {_fmt_price(bar['close'])}"))
+                lines.append(md(f"🕯 结果分钟：{edge} {_fmt_price(touch)} · 收盘 {_fmt_price(bar['close'])}"))
     lines.extend(["", _event_id(event_id)])
     return "\n".join(lines)
 
@@ -883,7 +856,7 @@ def msg_event_retest(event_id: str, retest: dict, *, triggered_at: float | None 
 def _report_metrics(icon_label: str, report: dict, fields: tuple) -> list[str]:
     values = [f"{name} {report[key]:{spec}}{unit}" for key, name, spec, unit in fields
               if report.get(key) is not None]
-    return [md(icon_label + " · " + " ｜ ".join(values))] if values else []
+    return [md(icon_label + "：" + " · ".join(values))] if values else []
 
 
 def msg_bedtime_checkup(r: dict, tz_offset_hours: float = 8.0, is_auto: bool = False) -> str:
@@ -894,7 +867,7 @@ def msg_bedtime_checkup(r: dict, tz_offset_hours: float = 8.0, is_auto: bool = F
         rating += f" · 风险分 {r['fragility_score']:.0f}/100"
     lines = [
         f"*{md(title)}*", md(f"🕒 {_bj_time(r['ts'])} 北京时间（UTC+8）"),
-        md(f"₿ 当前参考价 · {_fmt_price(r['price_now'])}"), f"*{md(rating)}*", "",
+        md(f"₿ 当前参考价：{_fmt_price(r['price_now'])}"), f"*{md(rating)}*", "",
     ]
     metrics = []
     if r.get("price_4h_pct") is not None:
@@ -902,20 +875,20 @@ def msg_bedtime_checkup(r: dict, tz_offset_hours: float = 8.0, is_auto: bool = F
     if r.get("range_4h_pct") is not None:
         metrics.append(f"振幅 {r['range_4h_pct']:.2f}%")
     if metrics:
-        lines.append(md("📈 近 4h 行情 · " + " ｜ ".join(metrics)))
+        lines.append(md("📈 近 4h 行情：" + " · ".join(metrics)))
     if r.get("oi_total_btc") is not None:
-        oi = f"📊 有效合约持仓 · {r['oi_total_btc']:,.0f} BTC"
+        oi = f"📊 有效合约持仓：{r['oi_total_btc']:,.0f} BTC"
         if r.get("oi_pct_7d") is not None:
-            oi += f" ｜ 近 7 天第 {r['oi_pct_7d']:.0f} 百分位"
+            oi += f" · 近 7 天第 {r['oi_pct_7d']:.0f} 百分位"
         if r.get("oi_4h_pct") is not None:
-            oi += f" ｜ 4h 变化 {r['oi_4h_pct']:+.2f}%"
+            oi += f" · 4h 变化 {r['oi_4h_pct']:+.2f}%"
         lines.append(md(oi))
     lines.extend(_report_metrics("🏛 分所持仓（BTC）", r, (
         ("oi_binance_btc", "Binance", ",.0f", ""), ("oi_bybit_btc", "Bybit", ",.0f", ""),
         ("oi_okx_btc", "OKX", ",.0f", ""))))
     flows = [f"{label}{fmt_net_usd(r.get(key + '_delta_4h') if r.get(key + '_coverage') else None)}"
              for key, label in (("spot", "现货"), ("perp", "合约"))]
-    lines.append(md("🌊 近 4h 主动成交 · " + " ｜ ".join(flows)))
+    lines.append(md("🌊 4h 主动成交：" + " · ".join(flows)))
     lines.extend(_report_metrics("🔬 分钟样本覆盖", r, (
         ("spot_coverage", "现货", ".0%", ""), ("perp_coverage", "合约", ".0%", ""))))
     lines.extend(_report_metrics("🌡 Coinbase 现货溢价", r, (
@@ -961,45 +934,46 @@ def msg_morning_report(r: dict, tz_offset_hours: float = 8.0, is_auto: bool = Fa
     title += f" · {r['hours']:g}h"
     change = r.get("price_change_pct")
     pct = f"{change:+.2f}%" if change is not None else "涨幅缺样"
-    lines = [f"*{md(title)}*", md(f"🕒 {_bj_time(r['start_ts'])} 至 {_bj_time(r['end_ts'])}（北京时间 UTC+8）"), "",
+    start, end = _bj_time(r["start_ts"]), _bj_time(r["end_ts"])
+    until = end[11:] if start[:10] == end[:10] else end
+    lines = [f"*{md(title)}*", md(f"🕒 {start} 至 {until}（北京时间 UTC+8）"), "",
              f"🧭 *{md(r['regime_badge'])}*",
-             md(f"📈 窗口起止价 · {_fmt_price(r['price_open'])} → {_fmt_price(r['price_close'])}（{pct}）")]
+             md(f"📈 起止价：{_fmt_price(r['price_open'])} → {_fmt_price(r['price_close'])}（{pct}）")]
     if r["regime"] == "insufficient":
         lines.append(md(r["hedge_hint"]))
     if r.get("price_low") is not None and r.get("price_high") is not None:
         amplitude = f" · 振幅 {r['range_pct']:.2f}%" if r.get("range_pct") is not None else ""
-        lines.append(md(f"↕️ 窗口价格区间 · {_fmt_price(r['price_low'])}～{_fmt_price(r['price_high'])}" + amplitude))
+        lines.append(md(f"↕️ 价格区间：{_fmt_price(r['price_low'])}～{_fmt_price(r['price_high'])}" + amplitude))
     oi = r.get("oi_change_btc")
     if oi is not None and r.get("oi_change_pct") is not None:
-        lines.append(md(f"📊 可比合约持仓变化 · {oi:+,.0f} BTC（{r['oi_change_pct']:+.2f}%）"))
+        lines.append(md(f"📊 可比合约持仓变化：{oi:+,.0f} BTC（{r['oi_change_pct']:+.2f}%）"))
     else:
-        lines.append("📊 可比合约持仓变化 · 缺样")
+        lines.append("📊 可比合约持仓变化：缺样")
     flows = [f"{label}{fmt_net_usd(r[key + '_delta_usd'] if r[key + '_coverage'] else None)}"
              for key, label in (("spot", "现货"), ("perp", "合约"))]
-    lines.append(md("🌊 窗口主动成交 · " + " ｜ ".join(flows)))
+    lines.append(md("🌊 主动成交净额：" + " · ".join(flows)))
     lines.extend(_report_metrics("🌡 Coinbase 现货溢价", r, (
         ("cb_prem_now", "当前", "+.3f", "%"), ("cb_prem_avg", "窗口均值", "+.3f", "%"))))
-    lines.append(md("🔬 分钟样本覆盖 · 现货 {spot_coverage:.0%} ｜ 合约 {perp_coverage:.0%}".format(**r)))
+    lines.append(md("🔬 分钟样本覆盖：现货 {spot_coverage:.0%} · 合约 {perp_coverage:.0%}".format(**r)))
     lines.append("")
-    lines.append(md(f"💥 已观测强平 {fmt_usd(r['total_liq_usd'])} · {r['n_liquidations']} 条记录，{r['n_events']} 次脉冲"))
+    lines.append(md(f"💥 已观测强平：{fmt_usd(r['total_liq_usd'])} · {r['n_liquidations']} 条记录，{r['n_events']} 次脉冲"))
     if r["n_liquidations"]:
-        lines.append(md(f"⚖️ 多单强平 {fmt_usd(r['long_liq_usd'])} ｜ 空单强平 {fmt_usd(r['short_liq_usd'])}"))
+        lines.append(md(f"⚖️ 强平金额：多单 {fmt_usd(r['long_liq_usd'])} · 空单 {fmt_usd(r['short_liq_usd'])}"))
         venues = [f"{label} {fmt_usd(r[key])}" for key, label in (
             ("binance_liq_usd", "Binance"), ("bybit_liq_usd", "Bybit"), ("okx_liq_usd", "OKX"))
             if r.get(key) is not None]
         if venues:
-            lines.append(md("🏛 分所强平 · " + " · ".join(venues)))
+            lines.append(md("🏛 分所强平：" + " · ".join(venues)))
         if r.get("coinm_liq_usd"):
-            lines.append(md(f"🏦 其中币本位强平 · {fmt_usd(r['coinm_liq_usd'])}"))
+            lines.append(md(f"🏦 其中币本位：{fmt_usd(r['coinm_liq_usd'])}"))
     event = r.get("highlight_event")
     if event:
-        lines.append("🏆 窗口内金额最大事件 · " + _event_history(event, as_of=r["end_ts"]))
-        lines.append(_event_id(event["id"]))
+        lines.append("🏆 金额最大事件：" + _event_history(event, as_of=r["end_ts"]))
         if r["n_events"] > 1:
             lines.append("/events 查看近期事件")
     reference = r.get("reference_price")
     if reference is not None:
-        lines.append(md(f"📍 当前参考价 · {_fmt_price(reference)}"))
+        lines.extend(["", md(f"📍 当前参考价：{_fmt_price(reference)}")])
     for key, label in (("long_cluster", "多单"), ("short_cluster", "空单")):
         band = r.get(key) or {}
         if band.get("cluster_low") is None:
@@ -1013,12 +987,14 @@ def msg_morning_report(r: dict, tz_offset_hours: float = 8.0, is_auto: bool = Fa
             else:
                 position = "现价在带内"
         zone = _fmt_cluster(band, f"{label}金额")
-        lines.append(md(f"🧱 {label}强平集中区 · {zone}" + (f" · {position}" if position else "")))
+        lines.append(md(f"🧱 {label}强平集中区：{zone}" + (f" · {position}" if position else "")))
     coverage = [f"{venue} {part:.0%}" for venue, part in (r.get("feed_coverage") or {}).items()]
     if coverage:
-        lines.append(md("📡 强平通道已记录连接时段 · " + " ｜ ".join(coverage)))
+        lines.append(md("📡 强平通道连接覆盖：" + " · ".join(coverage)))
     if r["regime"] != "insufficient":
-        lines.append("💡 如已有保护仓位，可结合本期行情复核对冲安排。")
+        lines.append("💡 如已有保护仓位，可据此复核对冲安排。")
+    if event:
+        lines.extend(["", _event_id(event["id"])])
     return "\n".join(lines)
 
 

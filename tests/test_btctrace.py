@@ -480,7 +480,7 @@ class TestEventEvidenceAndRetest(unittest.TestCase):
                 start = int(ev.analysis["retest"]["start_ts"])
                 original_deadline = start + 10 * 60
                 self.assertIn("计划观察至 " + tg._bj_time(original_deadline), tg._plain(messages[-1]))
-                self.assertIn("前兆", messages[-1])
+                self.assertNotIn("前兆", messages[-1])
                 for card in (messages[0], messages[-1]):
                     plain = tg._plain(card)
                     for removed in ("秒出现强平", "分市场", "交易所事件时间顺序", "VPS 接收时间顺序",
@@ -509,7 +509,7 @@ class TestEventEvidenceAndRetest(unittest.TestCase):
                 self.assertIn(tg._bj_time(t + 3), tg._plain(messages[-1]))
                 self.assertIn(tg._bj_time(saved["retest"]["result_ts"]), tg._plain(messages[-1]))
                 self.assertIn("Binance BTCUSDT 本事件多单强平带", messages[-1])
-                self.assertIn("结果分钟 · 低点 $60,000 ｜ 收盘 $60,030", tg._plain(messages[-1]))
+                self.assertIn("结果分钟：低点 $60,000 · 收盘 $60,030", tg._plain(messages[-1]))
                 self.assertEqual(db.pending_retests(), [])
                 db.upsert_metrics_bulk({
                     "minute_ts": start + i * 60, "usdt_low": 59_940, "usdt_high": 60_100,
@@ -1950,7 +1950,9 @@ class TestMultiExchangeAndSafetyNet(unittest.TestCase):
                 self.assertIn("观测到 3 所", open_txt)
                 self.assertIn("Binance $900.0K · Bybit $600.0K · OKX $480.0K", tg._plain(open_txt))
                 self.assertIn("⚖️ 强平金额占比", open_txt)
-                self.assertIn("本事件强平密集带", open_txt)
+                self.assertNotIn("本事件强平密集带", open_txt)
+                self.assertNotIn("同口径 ΔOI", open_txt)
+                self.assertNotIn("5 分钟主动成交净额", open_txt)
                 self.assertIn("衰竭评分", open_txt)
                 self.assertIn("完整金额路径", status_txt)
                 self.assertIn("密度路径 ≥ $750.0K", tg._plain(status_txt))
