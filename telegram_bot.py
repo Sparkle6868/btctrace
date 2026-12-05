@@ -37,7 +37,6 @@ from config import (
     retired_param_name,
 )
 from database import Database
-from market_feeds import liquidation_feeds
 
 log = logging.getLogger("btctrace")
 
@@ -1051,13 +1050,6 @@ def _compact_age(seconds: float) -> str:
     return f"{s}s"
 
 
-def _short_day(date: str) -> str:
-    parts = date.split("-")
-    if len(parts) == 3 and len(parts[0]) == 4:
-        return f"{parts[1]}-{parts[2]}"
-    return date
-
-
 def _status_trigger_lines(det: BtcPulseDetector, now_ts: float) -> list[str]:
     rules = det.cfg["detection"]
     amount = det.effective_min_usd(now_ts)
@@ -1103,8 +1095,6 @@ def msg_status(det: BtcPulseDetector, state: MarketState, now: float | None = No
         quotes = state.quotes_at(now_ts)
         fr, bb_fr, ox_fr = (quotes.get(k) for k in ("usdt_funding_pct", "bybit_funding_pct", "okx_funding_pct"))
         gl, tl = quotes.get("global_ls_usdt"), quotes.get("top_ls_usdt")
-    basis = quotes.get("usdt_basis_pct")
-    perp_spot = quotes.get("perp_spot_basis_pct")
     cb_prem = quotes.get("coinbase_premium_pct")
 
     params = det.get_params()
@@ -1132,32 +1122,8 @@ def msg_status(det: BtcPulseDetector, state: MarketState, now: float | None = No
     fr_str = " · ".join(fr_parts) if fr_parts else "—"
     cb_str = f"{cb_prem:+.3f}%" if cb_prem is not None else "—"
     feeds = state.feed_health.snapshot()
-    feed_lines = []
-    short_venue = {"Binance": "BN", "Bybit": "BB", "OKX": "OKX"}
-    for venue, names in liquidation_feeds(det.cfg).items():
-        records = [feeds.get(name, {}) for name in names]
-        connected = sum(r.get("connected_since") is not None for r in records)
-        last_liq = max((r.get("last_liquidation_at", 0.0) for r in records), default=0.0)
-        if last_liq:
-            latest = "强平 " + _compact_age(max(0.0, now_ts - last_liq)) + "前"
-        else:
-            latest = "强平未收到"
-        feed_lines.append(f"📡 {short_venue.get(venue, venue)} {connected}/{len(names)} · {latest}")
-    saved = det.db.get_settings(prefix="scheduler.")
     states = {"sent": "已发送", "unknown": "结果未知", "sending": "发送中",
               "failed": "失败", "disabled": "未启用"}
-    receipts = []
-    for slot, icon, title in (("bedtime", "🌙", "睡前"), ("morning", "☀️", "晨报")):
-        receipt = saved.get(f"scheduler.delivery.{slot}", "")
-        date, _, status = receipt.partition(" ")
-        legacy = saved.get(f"scheduler.last_{slot}_date")
-        if receipt:
-            detail = f"{_short_day(date)} {states.get(status, '状态未知')}"
-        elif legacy:
-            detail = f"{_short_day(legacy)} 送达未记录"
-        else:
-            detail = "无回执"
-        receipts.append(f"{icon} {title} {detail}")
     notice = det.db.get_settings(prefix="event.delivery.").get("event.delivery.latest", "")
     event_id, kind, status = (notice.rsplit(" ", 2) + ["", "", ""])[:3]
     kind_name = {"open": "开仓", "close": "收口", "retest": "复测"}.get(kind)
@@ -1216,8 +1182,6 @@ def msg_status(det: BtcPulseDetector, state: MarketState, now: float | None = No
     perp_5m = fmt_net_usd(flow_5m["perp_delta_usd"] if flow_5m["perp_bars"] else None)
     ls_text = f"{gl:.2f}" if gl is not None else "—"
     top_text = f"{tl:.2f}" if tl is not None else "—"
-    basis_text = f"{basis:+.3f}%" if basis is not None else "—"
-    perp_text = f"{perp_spot:+.3f}%" if perp_spot is not None else "—"
     clock = local_dt(now_ts, 8).strftime("%H:%M:%S")
     event_icon = "🚨" if det.event else "💤"
 
@@ -1235,8 +1199,6 @@ def msg_status(det: BtcPulseDetector, state: MarketState, now: float | None = No
         md(f"📊 持仓 {oi_main}"),
         *([md("🏛 " + " · ".join(oi_parts))] if oi_parts else []),
         md(f"💸 资金费率：{fr_str}"),
-        md(f"📐 标记−指数：{basis_text}"),
-        md(f"💱 永续−现货：{perp_text}"),
         md(f"🌊 5m 主动买卖：现货 {spot_5m} · 合约 {perp_5m}"),
         md(f"⚖️ 账户/大户多空比：{ls_text} / {top_text}"),
         "",
@@ -1252,11 +1214,9 @@ def msg_status(det: BtcPulseDetector, state: MarketState, now: float | None = No
         md(f"⌛ 运行 {uptime} · 收到强平 {det.msg_count} 条"),
         *([] if det.last_tick and _bj_time(det.last_tick) == _bj_time(now_ts)
           else [md("🕒 最近检测 " + (_bj_time(det.last_tick) if det.last_tick else "等待首轮"))]),
-        *[md(line) for line in receipts],
         md("📨 最近通知 " + event_notice),
         md("🖥 资源占用：" + format_process_stats()),
         md("🛡 REST 退避：" + safety_str),
-        *[md(line) for line in feed_lines],
         *[md(line) for line in sample_lines],
         md(f"💥 当前视窗 {fmt_usd(w.total)} · {w.active_seconds}s 活跃"),
         "",
