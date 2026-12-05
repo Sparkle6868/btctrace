@@ -738,6 +738,8 @@ def _open_analysis_snapshot(analysis: dict) -> dict:
         "perp_delta_5m",
         "basis_pct",
         "cb_premium_pct",
+        "funding_pct",
+        "global_ls_usdt",
         "precursor", "oi_evidence", "quote_sample_ts", "spot_quote_times", "sampled_at", "spread", "rules",
         "sources", "cb_premium_basis", "cb_trade_ts", "bn_spot_trade_ts", "perp_spot_basis_pct",
     )
@@ -936,9 +938,6 @@ def enrich_pulse_analysis(
             _apply_aligned_oi_score(analysis, cfg)
         fq = evaluate_flush_quality(flush_open, analysis)
         analysis["flush_quality"] = fq
-        # 收口建议优先采用出清质量研判
-        if fq.get("advice"):
-            analysis["advice"] = fq["advice"]
         analysis["open_snapshot"] = open_snapshot
     else:
         analysis["open_snapshot"] = _open_analysis_snapshot(analysis)
@@ -2165,7 +2164,7 @@ class BtcPulseDetector:
 
         self._log_close(ev, status)
         self._notify(ev.id, "close", self.tg_close,
-                     lambda: msg_event_close(ev, status, tz_offset_hours=self.tz_offset))
+                     lambda: msg_event_close(ev, status, tz_offset_hours=self.tz_offset, window_s=self.window_s))
 
     def _checkpoint_feeds(self, now: float) -> None:
         try:

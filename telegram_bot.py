@@ -96,7 +96,32 @@ def _shift_clock(clock, shift_hours: float) -> str:
 
 
 def _event_id(event_id: str) -> str:
-    return f"🆔 原始 ID（UTC 编码） `{_md_code(event_id)}`"
+    return f"🆔 ID `{_md_code(event_id)}`"
+
+
+def _bj_hm(ts: float) -> str:
+    return local_dt(ts, 8).strftime("%H:%M")
+
+
+def _reading_same(left, right, spec: str) -> bool:
+    if left is None or right is None:
+        return False
+    try:
+        return format(float(left), spec) == format(float(right), spec)
+    except (TypeError, ValueError):
+        return False
+
+
+def _fmt_event_band(band: dict) -> str:
+    low, high = band["cluster_low"], band["cluster_high"]
+    span = _fmt_price(low) if abs(high - low) < 1.0 else f"{_fmt_price(low)}～{_fmt_price(high)}"
+    return f"{span} · {fmt_usd(band.get('cluster_usd') or 0.0)}"
+
+
+def _without_repeated_flow(note: str) -> str:
+    parts = [part.strip() for part in str(note).split("·")]
+    kept = [part for part in parts if part and "5m" not in part]
+    return " · ".join(kept)
 
 
 def _fmt_cluster(cluster: dict | None, share_of: str = "事件金额") -> str:
@@ -694,13 +719,13 @@ def msg_safety_alert(exchange_name: str, pause_s: float, reason: str) -> str:
 
 
 def _venue_amounts(ev: Event) -> str:
-    amounts = (("Binance", ev.binance), ("Bybit", ev.bybit), ("OKX", ev.okx))
+    amounts = (("BN", ev.binance), ("BB", ev.bybit), ("OKX", ev.okx))
     observed = sorted(((name, usd) for name, usd in amounts if usd > 0),
                       key=lambda item: item[1], reverse=True)
     if not observed:
         return "🏛 分所金额：无可用记录"
     values = " · ".join(f"{name} {fmt_usd(usd)}" for name, usd in observed)
-    return md(f"🏛 分所金额（{len(observed)} 所）：{values}")
+    return md(f"🏛 {values}")
 
 
 def _event_distribution(ev: Event) -> list[str]:
@@ -715,23 +740,22 @@ def _event_analysis_lines(ev: Event, *, opening: bool) -> list[str]:
     a = ev.analysis or {}
     lines = []
     if a.get("score") is not None:
-        score = f"衰竭评分 {a['score']:.1f}/100"
-        lines.append(f"*{md(a.get('badge') or '强平衰竭')}* · {md(score)}")
-        if a.get("resonance_tag"):
-            lines[-1] += " · " + md(a["resonance_tag"])
+        badge = a.get("badge") or "强平衰竭"
+        score = f"{a['score']:.1f}/100"
+        lines.append(f"*{md(badge)}* · {md(score)}")
+        if a.get("advice"):
+            lines.append(md(a["advice"]))
     magnets = a.get("magnets") or {}
     if magnets:
         hours = magnets.get("lookback_hours")
-        window = f"（事件前 {hours:g}h）" if hours is not None else ""
-        bands = []
+        prefix = f"事件前 {hours:g}h" if hours is not None else "事件前"
         for key, side in (("upper_short", "上方空单"), ("lower_long", "下方多单")):
             band = magnets.get(key) or {}
-            if band.get("available"):
-                detail = _fmt_cluster(band, "同侧金额")
+            if band.get("available") and band.get("cluster_low") is not None:
+                detail = _fmt_event_band(band)
             else:
-                detail = (band.get("reason") or "缺少价带样本").removeprefix(side)
-            bands.append(f"{side} {detail}")
-        lines.append(md(f"🧲 历史强平带{window}：" + " · ".join(bands)))
+                detail = "样本不足"
+            lines.append(md(f"🧲 {prefix} {side}：{detail}"))
     if opening:
         precursor = a.get("precursor") or {}
         if precursor:
@@ -764,6 +788,7 @@ def _event_analysis_lines(ev: Event, *, opening: bool) -> list[str]:
 
     fr = a.get("funding_pct")
     gl = a.get("global_ls_usdt")
+    opened = a.get("open_snapshot") or {}
     if not opening:
         cb_p = a.get("cb_premium_pct")
         if cb_p is not None:
@@ -774,83 +799,95 @@ def _event_analysis_lines(ev: Event, *, opening: bool) -> list[str]:
     fx = a.get("usdt_usd_mid")
     if fx is not None and abs(fx - 1.0) >= 0.002:
         lines.append(md(f"🌡 USDT/USD：{fx:.5f}"))
-    if fr is not None:
+    if fr is not None and (opening or not _reading_same(opened.get("funding_pct"), fr, "+.4f")):
         lines.append(md(f"🌡 Binance BTCUSDT 永续资金费率：{fr:+.4f}%"))
-    if gl is not None:
+    if gl is not None and (opening or not _reading_same(opened.get("global_ls_usdt"), gl, ".2f")):
         lines.append(md(f"⚖️ Binance 账户多空比：{gl:.2f}"))
 
     return lines
 
 
 def msg_event_open(ev: Event, window_s: float, *, tz_offset_hours: float = 8.0) -> str:
-    a = ev.analysis or {}
     density = ev.trigger_reason == "density"
     path = "密度路径" if density else "完整金额路径"
     lines = [
         f"🚨 *BTC 强平脉冲触发*（{path}）",
-        md(f"🕰 触发：{_bj_time(ev.triggered_at)}（北京时间 UTC+8）"), "",
+        md(f"🕰 触发：{_bj_time(ev.triggered_at)} 北京时间"), "",
         f"💥 {md(f'{window_s:g} 秒视窗')}：*{md(fmt_usd(ev.trigger_total))}*",
         *_event_distribution(ev), "",
         *_event_analysis_lines(ev, opening=True),
     ]
-    if a.get("verdict") == "trend_danger" and a.get("advice"):
-        lines.append("💡 " + md(a["advice"]))
     lines.extend(["", _event_id(ev.id)])
     return "\n".join(lines)
 
 
-def msg_event_close(ev: Event, status: str, *, tz_offset_hours: float = 8.0) -> str:
-    closed = status == "closed"
-    title = "✅ *BTC 强平浪潮平息（CLOSED）*" if closed else "⚠️ *BTC 强平监测中断（INTERRUPTED）*"
-    end_label = "收口" if closed else "中断"
-    duration = ev.closed_at - ev.triggered_at
-    lines = [
-        title, md(f"🕰 触发：{_bj_time(ev.triggered_at)}（北京时间 UTC+8）"),
-        md(f"🕰 {end_label}：{_bj_time(ev.closed_at)} · 触发至{end_label} {duration:.0f}s"), "",
-        f"💰 累计强平：*{md(fmt_usd(ev.total))}* · {md(f'{ev.n} 条记录')}",
-        md(f"📈 较触发增加 {fmt_usd(ev.total - ev.trigger_total)} · 视窗峰值 {fmt_usd(ev.peak)}"),
-        *_event_distribution(ev), "",
-        *_event_analysis_lines(ev, opening=False),
-    ]
+def _close_judgement_lines(ev: Event, *, closed: bool) -> list[str]:
+    lines = []
     quality = ev.analysis.get("flush_quality") or {}
     if closed and quality.get("badge"):
-        lines.extend(["", "🧪 出清评估：*" + md(quality["badge"]) + "*"])
+        lines.append("🧪 出清评估：*" + md(quality["badge"]) + "*")
         start_oi = quality.get("open_oi_change_pct")
         end_oi = quality.get("close_oi_change_pct")
         if quality.get("oi_basis") == "unaligned":
             lines.append(md(quality.get("note") or "开仓与收口的合约样本不一致"))
         elif start_oi is not None and end_oi is not None:
             lines.append(md(f"📊 持仓较事件前基准：触发 {start_oi:+.2f}% → 收口 {end_oi:+.2f}%"))
-        elif quality.get("note"):
-            lines.append(md(quality["note"]))
+        else:
+            note = _without_repeated_flow(quality.get("note") or "")
+            if note:
+                lines.append(md(note))
     retest = ev.analysis.get("retest") or {}
     if retest.get("status") == "pending" and retest.get("deadline_ts") is not None:
-        lines.append(md(f"🔎 价带复测：计划观察至 {_bj_time(retest['deadline_ts'])}（北京时间 UTC+8）"))
-        lines.append("若及时确认守住、受阻或越过密集带远边，按设置通知。")
+        lines.append(md(f"🔎 复测至 {_bj_hm(retest['deadline_ts'])}，守住、受阻或越过远边会再通知。"))
     else:
         lines.append(md("🔎 " + (event_retest_label(retest) if retest else "本次未安排复测")))
-    lines.extend(["", _event_id(ev.id)])
+    return lines
+
+
+def msg_event_close(ev: Event, status: str, *, tz_offset_hours: float = 8.0, window_s: float = 60) -> str:
+    closed = status == "closed"
+    title = "✅ *BTC 强平浪潮平息（CLOSED）*" if closed else "⚠️ *BTC 强平监测中断（INTERRUPTED）*"
+    end_label = "收口" if closed else "中断"
+    duration = ev.closed_at - ev.triggered_at
+    added = ev.total - ev.trigger_total
+    added_text = f"+{fmt_usd(added)}" if added >= 0 else fmt_usd(added)
+    lines = [
+        title, md(f"🕰 触发：{_bj_time(ev.triggered_at)} 北京时间"),
+        md(f"🕰 {end_label}：{_bj_time(ev.closed_at)} · 触发至{end_label} {duration:.0f}s"), "",
+        f"💰 *{md(f'累计 {fmt_usd(ev.total)} · {ev.n} 条记录 · 较触发 {added_text}')}*",
+        md(f"📈 {window_s:g} 秒窗口最高 {fmt_usd(ev.peak)}"),
+        *_event_distribution(ev),
+        "",
+        *_close_judgement_lines(ev, closed=closed),
+        "",
+        *_event_analysis_lines(ev, opening=False),
+        "",
+        _event_id(ev.id),
+    ]
     return "\n".join(lines)
 
 
 def msg_event_retest(event_id: str, retest: dict, *, triggered_at: float | None = None) -> str:
-    lines = [f"🔎 *{md('BTC 收口复测 · ' + event_retest_label(retest))}*"]
-    if retest.get("result_ts") is not None:
-        stamp_label = "判定分钟收盘" if retest["status"] in ("held", "invalidated") else "观察结束"
-        lines.append(md(f"🕒 {stamp_label}：{_bj_time(retest['result_ts'])}（北京时间 UTC+8）"))
-    if triggered_at is not None:
-        lines.append(md(f"🔗 关联触发：{_bj_time(triggered_at)}（UTC+8）"))
+    del triggered_at
+    lines = [f"🔎 *{md('收口复测 · ' + event_retest_label(retest))}*"]
     if retest.get("side") in ("LONG", "SHORT") and retest.get("cluster_low") is not None:
         side = "多单" if retest["side"] == "LONG" else "空单"
         edge = "低点" if side == "多单" else "高点"
-        lines.extend(["", md(f"🧱 {retest['market']} 本事件{side}强平带：{_fmt_price(retest['cluster_low'])}～{_fmt_price(retest['cluster_high'])}"),
-                      md(f"📍 同侧参考{edge}：{_fmt_price(retest['extreme'])}")])
+        lines.extend([
+            md(f"🧱 {side}带 {_fmt_price(retest['cluster_low'])}～{_fmt_price(retest['cluster_high'])}"),
+            md(f"📍 参考{edge} {_fmt_price(retest['extreme'])}"),
+        ])
         bars = retest.get("bars") or []
-        if bars and retest.get("result_ts") is not None and bars[-1].get("end_ts") == retest["result_ts"]:
+        result_ts = retest.get("result_ts")
+        if bars and result_ts is not None and bars[-1].get("end_ts") == result_ts:
             bar = bars[-1]
             touch = bar.get("low" if side == "多单" else "high")
             if touch is not None and bar.get("close") is not None:
-                lines.append(md(f"🕯 结果分钟：{edge} {_fmt_price(touch)} · 收盘 {_fmt_price(bar['close'])}"))
+                lines.append(md(
+                    f"🕯 {_bj_hm(result_ts)} 北京时间 · {edge} {_fmt_price(touch)} · 收盘 {_fmt_price(bar['close'])}"
+                ))
+    elif retest.get("result_ts") is not None:
+        lines.append(md(f"🕯 {_bj_hm(retest['result_ts'])} 北京时间"))
     lines.extend(["", _event_id(event_id)])
     return "\n".join(lines)
 
