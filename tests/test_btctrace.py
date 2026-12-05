@@ -480,7 +480,12 @@ class TestEventEvidenceAndRetest(unittest.TestCase):
                 start = int(ev.analysis["retest"]["start_ts"])
                 original_deadline = start + 10 * 60
                 self.assertIn("计划观察至 " + tg._bj_time(original_deadline), tg._plain(messages[-1]))
-                self.assertNotIn("前兆", messages[-1])
+                self.assertIn("前兆", messages[-1])
+                for card in (messages[0], messages[-1]):
+                    plain = tg._plain(card)
+                    for removed in ("秒出现强平", "分市场", "交易所事件时间顺序", "VPS 接收时间顺序",
+                                    "标记−指数", "永续−现货", "触发时相对各所基线"):
+                        self.assertNotIn(removed, plain)
                 reply = tg.handle_telegram_command(det, "/set retest 15", "123", now=t + 90)
                 self.assertIn("15m", reply)
                 self.assertEqual(ev.analysis["retest"]["deadline_ts"], original_deadline)
@@ -1945,7 +1950,6 @@ class TestMultiExchangeAndSafetyNet(unittest.TestCase):
                 self.assertIn("观测到 3 所", open_txt)
                 self.assertIn("Binance $900.0K · Bybit $600.0K · OKX $480.0K", tg._plain(open_txt))
                 self.assertIn("⚖️ 强平金额占比", open_txt)
-                self.assertNotIn("VPS 接收时间顺序", open_txt)
                 self.assertIn("本事件强平密集带", open_txt)
                 self.assertIn("衰竭评分", open_txt)
                 self.assertIn("完整金额路径", status_txt)
