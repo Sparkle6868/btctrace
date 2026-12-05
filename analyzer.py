@@ -2,7 +2,7 @@
 
 核心模块：
 1. compute_price_cluster : 统计强平单价格密集区（支撑/阻力真空带）
-2. evaluate_exhaustion   : 计算 0~100 接针衰竭评分（ΔOI + Spot/Perp CVD + 基差 + 币本位 + 情绪）
+2. evaluate_exhaustion   : 计算 0~100 接针衰竭评分（ΔOI + 现货 CVD + 基差 + 币本位占比 + 情绪）
 3. compute_magnet_bands  : 历史多空强平分侧聚类 → 上方空/下方多参考磁力带
 4. evaluate_precursor    : 触发前暖机前兆分（0~1）
 5. evaluate_flush_quality: 收口出清质量研判（开→收演变）
@@ -47,6 +47,69 @@ log = logging.getLogger("btctrace")
 
 def _clamp01(x: float) -> float:
     return max(0.0, min(1.0, x))
+
+
+# 绿色徽章与真出清共用：可比 OI 至少下降这么多（百分数）才算出清成立。
+OI_FLUSH_PCT = 0.15
+
+
+def _oi_dimension(oi_change_pct: float | None, oi_flush_full: float, oi_build_warn: float) -> tuple[float, bool]:
+    if oi_change_pct is None:
+        return 0.0, False
+    if oi_change_pct < 0:
+        return 35.0 * _clamp01((-oi_change_pct) / max(0.05, oi_flush_full)), False
+    if oi_change_pct >= oi_build_warn:
+        return 0.0, True
+    return 5.0 * (1.0 - oi_change_pct / max(0.01, oi_build_warn)), False
+
+
+def _funding_points(funding: float | None, *, negative: bool) -> float:
+    """费率绝对值超过 0.01% 才计分，0.04% 满分。多单看负费率，空单看正费率。"""
+    if funding is None:
+        return 0.0
+    magnitude = -funding if negative else funding
+    if magnitude <= 0.01:
+        return 0.0
+    return 8.0 * _clamp01((magnitude - 0.01) / 0.03)
+
+
+def _exhaustion_verdict(
+    score: float,
+    oi_change_pct: float | None,
+    trend_warning: bool,
+    spot_dump_warning: bool,
+    spot_flow_warning: bool,
+    cb_dump_warning: bool,
+    cb_prem: float | None,
+    dominant: str,
+) -> tuple[str, str, str]:
+    if trend_warning or spot_dump_warning:
+        evidence = []
+        if trend_warning and oi_change_pct is not None:
+            evidence.append(f"同口径 OI 增加 {oi_change_pct:+.2f}%")
+        if spot_flow_warning:
+            evidence.append("Binance 现货净卖偏强" if dominant == "LONG" else "Binance 现货净买偏强")
+        if cb_dump_warning and cb_prem is not None:
+            evidence.append(f"Coinbase 溢价 {cb_prem:+.3f}%")
+        if not trend_warning:
+            if oi_change_pct is None:
+                evidence.append("OI 缺样")
+            elif oi_change_pct < 0:
+                evidence.append(f"可比 OI 下降 {abs(oi_change_pct):.2f}%，现货或溢价仍顺势")
+            else:
+                evidence.append("OI 未达到增仓阈值")
+        return "trend_danger", "🔴 逆势反转证据弱", " · ".join(evidence)
+    if score >= 65.0 and oi_change_pct is not None and oi_change_pct <= -OI_FLUSH_PCT:
+        return (
+            "reversal_watch",
+            "🟢 可比持仓回落",
+            "可比 OI 回落且有其他出清证据，后续观察本次强平区是否守住。",
+        )
+    return (
+        "neutral",
+        "🟡 出清证据有限",
+        "出清证据尚不充分（可能为局部扫损或现货态度不明），建议多看少动，等待二次回踩确认。",
+    )
 
 
 # --------------------------------------------------------------------------
@@ -134,7 +197,6 @@ def evaluate_exhaustion(
 ) -> dict:
     now = time.time() if now_ts is None else now_ts
     sc = cfg.get("scoring", {})
-    det_cfg = cfg.get("detection", {})
 
     oi_flush_full = float(sc.get("oi_flush_full_pct", 0.8))
     oi_build_warn = float(sc.get("oi_build_warn_pct", 0.15))
@@ -153,7 +215,6 @@ def evaluate_exhaustion(
     bb_usd = float(event_summary.get("bybit_usd") or 0.0)
     ox_usd = float(event_summary.get("okx_usd") or 0.0)
     n_exchanges = int(event_summary.get("n_exchanges") or sum(1 for v in (bn_usd, bb_usd, ox_usd) if v > 0) or 1)
-    active_s = int(event_summary.get("active_seconds") or 0)
     dominant = event_summary.get("dominant_side") or ("LONG" if long_usd >= short_usd else "SHORT")
 
     quotes = state.quotes_at(now)
@@ -169,16 +230,7 @@ def evaluate_exhaustion(
     oi = state.compare_contract_oi(started_at - 15 * 60, now)
     oi_change_pct = oi["change_pct"]
 
-    trend_warning = False
-    dim_oi = 0.0
-    if oi_change_pct is not None:
-        if oi_change_pct < 0:
-            dim_oi = 35.0 * _clamp01((-oi_change_pct) / max(0.05, oi_flush_full))
-        elif oi_change_pct >= oi_build_warn:
-            dim_oi = 0.0
-            trend_warning = True
-        else:
-            dim_oi = 5.0 * (1.0 - oi_change_pct / max(0.01, oi_build_warn))
+    dim_oi, trend_warning = _oi_dimension(oi_change_pct, oi_flush_full, oi_build_warn)
 
     # 2) 现货主动承接 (5m Spot CVD) + 期现基差超调 + Coinbase 溢价 (0~30)
     flow_5m = state.klines.window_flow(5, now)
@@ -224,33 +276,23 @@ def evaluate_exhaustion(
 
     dim_flow_basis = min(30.0, basis_score + spot_score + cb_bonus)
 
-    # 3) 清算成色：币本位参与度 + 规模与脉冲密度 (0~20)
+    # 3) 清算成色：只看币本位占比 (0~20)。金额和持续秒数已由触发条件表达。
     coinm_share = (coinm_usd / total_usd) if total_usd > 0 else 0.0
-    coinm_pts = 12.0 * max(_clamp01(coinm_share / max(0.01, coinm_full_share)), _clamp01(coinm_usd / 250_000.0))
-    min_usd = max(1.0, float(det_cfg.get("min_total_usd", 1_500_000)))
-    scale_pts = 5.0 * _clamp01(total_usd / (2.0 * min_usd))
-    min_act = max(1, int(det_cfg.get("min_active_seconds", 8) or 8))
-    density_pts = 3.0 * _clamp01(active_s / min_act)
-    dim_liq_quality = min(20.0, coinm_pts + scale_pts + density_pts)
+    dim_liq_quality = 20.0 * _clamp01(coinm_share / max(0.01, coinm_full_share))
 
     # 4) 情绪释放与资金费率极值 (0~15)
     dim_crowding = 0.0
-    if dominant == "LONG":
-        if usdt_funding is not None and usdt_funding < 0:
-            dim_crowding += 8.0 * _clamp01((-usdt_funding) / 0.02 + 0.5)
-        if global_ls is not None:
+    dim_crowding += _funding_points(usdt_funding, negative=dominant == "LONG")
+    if global_ls is not None:
+        if dominant == "LONG":
             if global_ls <= 1.0:
                 dim_crowding += 7.0 * _clamp01((1.15 - global_ls) / 0.45)
             elif global_ls >= crowded_long and (oi_change_pct is not None and oi_change_pct < 0):
                 dim_crowding += 6.0 * _clamp01((global_ls - 1.8) / 1.0)
-    else:
-        if usdt_funding is not None and usdt_funding > 0.015:
-            dim_crowding += 8.0 * _clamp01(usdt_funding / 0.04)
-        if global_ls is not None:
-            if global_ls >= crowded_long:
-                dim_crowding += 7.0 * _clamp01((global_ls - 1.8) / 1.0)
-            elif global_ls <= crowded_short and (oi_change_pct is not None and oi_change_pct < 0):
-                dim_crowding += 6.0
+        elif global_ls >= crowded_long:
+            dim_crowding += 7.0 * _clamp01((global_ls - 1.8) / 1.0)
+        elif global_ls <= crowded_short and (oi_change_pct is not None and oi_change_pct < 0):
+            dim_crowding += 7.0 * _clamp01((crowded_short + 0.15 - global_ls) / 0.45)
     dim_crowding = min(15.0, dim_crowding)
 
     raw_score = dim_oi + dim_flow_basis + dim_liq_quality + dim_crowding
@@ -265,27 +307,10 @@ def evaluate_exhaustion(
         venue = max(exchanges, key=exchanges.__getitem__)
         resonance_tag += f" · {venue} 占 {exchanges[venue] / total_usd:.0%}"
 
-    if trend_warning or (spot_dump_warning and score < 55.0):
-        verdict = "trend_danger"
-        evidence = []
-        if trend_warning:
-            evidence.append(f"同口径 OI 增加 {oi_change_pct:+.2f}%")
-        if spot_flow_warning:
-            evidence.append("Binance 现货净卖偏强" if dominant == "LONG" else "Binance 现货净买偏强")
-        if cb_dump_warning:
-            evidence.append(f"Coinbase 溢价 {cb_prem:+.3f}%")
-        if not trend_warning:
-            evidence.append("OI 缺样，增仓待确认" if oi_change_pct is None else "OI 未达到增仓阈值")
-        badge = "🔴 逆势反转证据弱"
-        advice = " · ".join(evidence)
-    elif score >= 65.0 and oi_change_pct is not None and oi_change_pct < 0:
-        verdict = "reversal_watch"
-        badge = "🟢 可比持仓回落"
-        advice = "可比 OI 回落且有其他出清证据，后续观察本次强平区是否守住。"
-    else:
-        verdict = "neutral"
-        badge = "🟡 出清证据有限"
-        advice = "出清证据尚不充分（可能为局部扫损或现货态度不明），建议多看少动，等待二次回踩确认。"
+    verdict, badge, advice = _exhaustion_verdict(
+        score, oi_change_pct, trend_warning, spot_dump_warning,
+        spot_flow_warning, cb_dump_warning, cb_prem, dominant,
+    )
 
     reasons: list[str] = [resonance_tag]
     if oi_change_pct is not None:
@@ -313,6 +338,7 @@ def evaluate_exhaustion(
         "okx_usd": ox_usd,
         "trend_warning": trend_warning,
         "spot_dump_warning": spot_dump_warning,
+        "spot_flow_warning": spot_flow_warning,
         "cb_dump_warning": cb_dump_warning,
         "price_now": flow_5m["price_close"],
         "usdt_price_close": flow_5m["usdt_price_close"],
@@ -607,6 +633,18 @@ def evaluate_precursor(
 # --------------------------------------------------------------------------
 # 5. 收口出清质量研判（开→收演变）
 # --------------------------------------------------------------------------
+def _flush_result(
+    tag: str, badge: str, note: str, advice: str,
+    open_oi, close_oi, open_trend: bool, close_trend: bool, oi_basis: str | None,
+) -> dict:
+    return {
+        "tag": tag, "badge": badge, "note": note, "advice": advice,
+        "open_oi_change_pct": open_oi, "close_oi_change_pct": close_oi,
+        "open_trend_warning": open_trend, "close_trend_warning": close_trend,
+        "oi_basis": oi_basis,
+    }
+
+
 def evaluate_flush_quality(open_snap: dict | None, close_a: dict) -> dict:
     """对比开仓快照与收口分析，给出真/假出清与中途转向等标签。"""
     close_oi = close_a.get("oi_change_pct")
@@ -614,8 +652,9 @@ def evaluate_flush_quality(open_snap: dict | None, close_a: dict) -> dict:
     close_perp = close_a.get("perp_delta_5m")
     close_trend = bool(close_a.get("trend_warning"))
     close_spot_dump = bool(close_a.get("spot_dump_warning"))
-    spot_covered = close_spot is not None and close_a.get("spot_bars_5m", 4) >= 4
+    spot_covered = close_spot is not None and int(close_a.get("spot_bars_5m") or 0) >= 4
     dominant = close_a.get("dominant_side") or "LONG"
+    oi_basis = close_a.get("oi_basis")
 
     open_oi = None
     open_trend = False
@@ -623,48 +662,30 @@ def evaluate_flush_quality(open_snap: dict | None, close_a: dict) -> dict:
         open_oi = open_snap.get("oi_change_pct")
         open_trend = bool(open_snap.get("trend_warning"))
 
+    if oi_basis == "unaligned":
+        return _flush_result(
+            "unaligned", "🟡 出清质量待确认", "开仓与收口的合约样本不一致",
+            "开仓与收口的合约样本不一致，不能把两边的持仓变化当成同一次出清。",
+            open_oi, close_oi, open_trend, close_trend, oi_basis,
+        )
+
     direction = -1 if dominant == "LONG" else 1
     flow_side = "卖" if dominant == "LONG" else "买"
     spot_aligned = close_spot is not None and direction * close_spot >= 1_000_000.0
     spot_lead = spot_aligned or close_spot_dump
     perp_aligned = close_perp is not None and direction * close_perp >= 3_000_000.0
-    oi_flushed = close_oi is not None and close_oi <= -0.15
+    oi_flushed = close_oi is not None and close_oi <= -OI_FLUSH_PCT
     oi_building = close_oi is not None and close_oi >= 0.05
-
     turned = (
-        open_oi is not None
-        and close_oi is not None
-        and open_oi >= 0.05
-        and close_oi <= -0.05
+        open_oi is not None and close_oi is not None
+        and open_oi >= 0.05 and close_oi <= -0.05
     )
-    stayed_fake = (
-        open_oi is not None
-        and close_oi is not None
-        and open_oi >= 0.0
-        and close_oi >= 0.0
-    ) or (close_trend and not oi_flushed)
+    stayed_flat = (
+        open_oi is not None and close_oi is not None
+        and open_oi >= 0.0 and close_oi >= 0.0
+    )
 
-    if turned and spot_covered and not spot_lead:
-        tag = "turned_flush"
-        badge = "🔄 中途转向 · 开增仓→收出清"
-        note = (
-            f"触发时 ΔOI {open_oi:+.2f}% → 收口 {close_oi:+.2f}%，杠杆已开始净流出"
-            if open_oi is not None and close_oi is not None
-            else "触发时偏增仓，收口已转为出清"
-        )
-        advice = "浪潮后半段出现去杠杆迹象，勿用开仓禁区结论一刀切；可观察密集区是否企稳后再评估左侧。"
-    elif oi_flushed and spot_covered and not spot_lead and not close_trend:
-        tag = "true_flush"
-        badge = "✅ 真出清 · 杠杆回落"
-        note = (
-            f"收口可比 ΔOI {close_oi:+.2f}%，现货未持续顺势施压"
-            if close_oi is not None
-            else "持仓净下降且现货态度尚可"
-        )
-        advice = "可比 OI 已回落，观察后续价格对强平密集区的复测。"
-    elif oi_building or (close_trend and (spot_lead or perp_aligned)) or stayed_fake:
-        tag = "fake_flush"
-        badge = "⚠️ 去杠杆不足 · " + (f"{flow_side}盘仍在推进" if spot_aligned or perp_aligned else "OI 未明显回落")
+    def flow_note() -> str:
         parts = []
         if close_oi is not None:
             parts.append(f"ΔOI {close_oi:+.2f}%")
@@ -672,11 +693,26 @@ def evaluate_flush_quality(open_snap: dict | None, close_a: dict) -> dict:
             parts.append(f"合约5m {fmt_net_usd(close_perp)}")
         if close_spot is not None:
             parts.append(f"现货5m {fmt_net_usd(close_spot)}")
-        note = " · ".join(parts)
-        advice = "观察强平结束后是否出现去杠杆和价格反转的证据。"
+        return " · ".join(parts)
+
+    if oi_building or stayed_flat:
+        tag, badge = "fake_flush", "⚠️ 去杠杆不足 · " + (
+            f"{flow_side}盘仍在推进" if spot_aligned or perp_aligned else "OI 未明显回落"
+        )
+        note, advice = flow_note(), "观察强平结束后是否出现去杠杆和价格反转的证据。"
+    elif (turned or oi_flushed) and spot_lead:
+        tag, badge = "contested_flush", "⚠️ 持仓已降 · 现货仍顺势"
+        note, advice = flow_note(), "持仓已回落，但现货仍与强平同向，先不当作出清完成。"
+    elif turned and spot_covered and not spot_lead:
+        tag, badge = "turned_flush", "🔄 中途转向 · 开增仓→收出清"
+        note = f"触发时 ΔOI {open_oi:+.2f}% → 收口 {close_oi:+.2f}%，杠杆已开始净流出"
+        advice = "浪潮后半段出现去杠杆迹象，勿用开仓禁区结论一刀切；可观察密集区是否企稳后再评估左侧。"
+    elif oi_flushed and spot_covered and not spot_lead and not close_trend:
+        tag, badge = "true_flush", "✅ 真出清 · 杠杆回落"
+        note = f"收口可比 ΔOI {close_oi:+.2f}%，现货未持续顺势施压"
+        advice = "可比 OI 已回落，观察后续价格对强平密集区的复测。"
     else:
-        tag = "local_sweep"
-        badge = "🟡 出清质量待确认"
+        tag, badge = "local_sweep", "🟡 出清质量待确认"
         evidence = ["OI 缺少可比样本" if close_oi is None else f"可比 ΔOI {close_oi:+.2f}%"]
         for market, aligned, net in (("现货", spot_aligned, close_spot), ("合约", perp_aligned, close_perp)):
             if aligned:
@@ -684,16 +720,7 @@ def evaluate_flush_quality(open_snap: dict | None, close_a: dict) -> dict:
         note = " · ".join(evidence)
         advice = "等待" + ("回踩" if dominant == "LONG" else "反抽") + "复测。"
 
-    return {
-        "tag": tag,
-        "badge": badge,
-        "note": note,
-        "advice": advice,
-        "open_oi_change_pct": open_oi,
-        "close_oi_change_pct": close_oi,
-        "open_trend_warning": open_trend,
-        "close_trend_warning": close_trend,
-    }
+    return _flush_result(tag, badge, note, advice, open_oi, close_oi, open_trend, close_trend, oi_basis)
 
 
 def _open_analysis_snapshot(analysis: dict) -> dict:
@@ -704,6 +731,7 @@ def _open_analysis_snapshot(analysis: dict) -> dict:
         "badge",
         "trend_warning",
         "spot_dump_warning",
+        "spot_flow_warning",
         "oi_change_pct",
         "oi_change_btc", "spot_bars_5m", "perp_bars_5m",
         "spot_delta_5m",
@@ -762,20 +790,88 @@ def evaluate_retest(retest: dict, state: MarketState, now: float, *, recovered=(
 
 
 RETEST_STATUS_LABELS = {
-    "pending": "观察中", "held": "回踩守住", "invalidated": "极值失守",
+    "pending": "观察中", "held": "回踩守住", "invalidated": "密集带失守",
     "expired": "窗口结束，未出现有效复测", "insufficient": "分钟行情缺样，无法判定",
     "unavailable": "无 Binance BTCUSDT 同侧价位，未启动复测",
 }
 
 
 def event_retest_label(retest: dict) -> str:
-    if retest["status"] == "held":
+    status = retest.get("status")
+    if status == "held":
         return {"SHORT": "反抽受阻", "LONG": "回踩守住"}.get(retest.get("side"), "复测成立，方向未记录")
-    if retest["status"] == "invalidated":
-        return {"LONG": "跌破参考低点", "SHORT": "突破参考高点"}.get(retest.get("side"), "极值失守")
-    if retest["status"] == "pending" and retest.get("missing_minutes"):
+    if status == "invalidated":
+        return {"LONG": "跌破参考低点", "SHORT": "突破参考高点"}.get(retest.get("side"), "密集带失守")
+    if status == "pending" and retest.get("missing_minutes"):
         return "分钟行情待补，暂不能判定"
-    return RETEST_STATUS_LABELS.get(retest["status"], "复测状态未知")
+    if status == "unavailable" and retest.get("reason") == "同侧价位样本不足":
+        return "同侧价位样本不足，未启动复测"
+    return RETEST_STATUS_LABELS.get(status, "复测状态未知")
+
+
+def _apply_aligned_oi_score(analysis: dict, cfg: dict) -> None:
+    """用对齐后的 OI 重算 OI 分和徽章，其余维度保持收口时的结果。"""
+    sc = cfg.get("scoring", {})
+    dim_oi, trend = _oi_dimension(
+        analysis.get("oi_change_pct"),
+        float(sc.get("oi_flush_full_pct", 0.8)),
+        float(sc.get("oi_build_warn_pct", 0.15)),
+    )
+    dims = dict(analysis.get("dims") or {})
+    dims["oi"] = round(dim_oi, 1)
+    raw = sum(float(dims.get(key) or 0.0) for key in ("oi", "flow_basis", "liq_quality", "crowding"))
+    score = round(min(45.0, raw) if trend else min(100.0, max(0.0, raw)), 1)
+    verdict, badge, advice = _exhaustion_verdict(
+        score, analysis.get("oi_change_pct"), trend,
+        bool(analysis.get("spot_dump_warning")), bool(analysis.get("spot_flow_warning")),
+        bool(analysis.get("cb_dump_warning")), analysis.get("cb_premium_pct"),
+        analysis.get("dominant_side") or "LONG",
+    )
+    analysis.update(score=score, trend_warning=trend, verdict=verdict, badge=badge, advice=advice, dims=dims)
+
+
+def _align_close_oi(open_snapshot: dict | None, analysis: dict) -> tuple[dict | None, dict]:
+    """把开仓、收口持仓收成同一组合约。返回出清用的开仓快照，以及要写回收口分析的字段。"""
+    open_evidence = (open_snapshot or {}).get("oi_evidence") or {}
+    open_market_rows = open_evidence.get("markets") or []
+    if not open_market_rows:
+        return open_snapshot, {"oi_basis": "close_only"}
+    close_evidence = analysis.get("oi_evidence") or {}
+    open_markets = {(m["exchange"], m["symbol"]): m for m in open_market_rows}
+    common = []
+    for market in close_evidence.get("markets") or []:
+        key = (market["exchange"], market["symbol"])
+        previous = open_markets.get(key)
+        if (previous and previous.get("unit") == market.get("unit")
+                and previous.get("start_received_at") == market.get("start_received_at")):
+            common.append((previous, market))
+    if not common:
+        return open_snapshot, {"oi_basis": "unaligned"}
+    base = sum(previous["start_btc"] for previous, _ in common)
+    if base <= 0:
+        return open_snapshot, {"oi_basis": "unaligned"}
+    open_end = sum(previous["end_btc"] for previous, _ in common)
+    close_end = sum(market["end_btc"] for _, market in common)
+    open_pct = (open_end / base - 1.0) * 100.0
+    close_pct = (close_end / base - 1.0) * 100.0
+    markets = []
+    for previous, market in common:
+        start_btc = previous["start_btc"]
+        markets.append({
+            **market, "start_btc": start_btc, "end_btc": market["end_btc"],
+            "change_pct": (market["end_btc"] / start_btc - 1.0) * 100.0 if start_btc else None,
+        })
+    evidence = {
+        **close_evidence, "markets": markets, "start_btc": base, "end_btc": close_end,
+        "change_btc": close_end - base, "change_pct": close_pct,
+        "start_ts": max(item["start_received_at"] for item in markets),
+        "end_ts": max(item["end_received_at"] for item in markets),
+    }
+    flush_open = {**(open_snapshot or {}), "oi_change_pct": open_pct}
+    return flush_open, {
+        "oi_basis": "aligned", "oi_change_pct": close_pct, "oi_change_btc": close_end - base,
+        "ref_oi_btc": base, "cur_oi_btc": close_end, "oi_evidence": evidence,
+    }
 
 
 def enrich_pulse_analysis(
@@ -802,7 +898,7 @@ def enrich_pulse_analysis(
     analysis["sources"] = state.feed_health.snapshot()
     analysis["spread"] = event_summary.get("spread", [])
     analysis["rules"] = {
-        "version": 4,
+        "version": 5,
         "scoring": dict(cfg.get("scoring", {})),
         "detection": dict(cfg.get("detection", {})),
     }
@@ -834,26 +930,11 @@ def enrich_pulse_analysis(
     analysis["precursor"] = precursor
 
     if phase == "close":
-        open_oi = (open_snapshot or {}).get("oi_evidence")
-        close_oi = analysis["oi_evidence"]
-        comparable_open = open_snapshot
-        comparable_close = analysis
-        if open_oi is not None:
-            comparable_open = {**open_snapshot, "oi_change_pct": None}
-            open_markets = {(m["exchange"], m["symbol"]): m for m in open_oi["markets"]}
-            common = [(open_markets[key], m) for m in close_oi["markets"]
-                      if (key := (m["exchange"], m["symbol"])) in open_markets
-                      and open_markets[key]["unit"] == m["unit"]
-                      and open_markets[key]["start_received_at"] == m["start_received_at"]]
-            if common:
-                base = sum(open_market["start_btc"] for open_market, _ in common)
-                comparable_open["oi_change_pct"] = (
-                    sum(m["end_btc"] for m, _ in common) / base - 1.0
-                ) * 100.0
-                comparable_close = {**analysis, "oi_change_pct": (
-                    sum(m["end_btc"] for _, m in common) / base - 1.0
-                ) * 100.0}
-        fq = evaluate_flush_quality(comparable_open, comparable_close)
+        flush_open, aligned = _align_close_oi(open_snapshot, analysis)
+        analysis.update(aligned)
+        if analysis.get("oi_basis") == "aligned":
+            _apply_aligned_oi_score(analysis, cfg)
+        fq = evaluate_flush_quality(flush_open, analysis)
         analysis["flush_quality"] = fq
         # 收口建议优先采用出清质量研判
         if fq.get("advice"):
@@ -2110,16 +2191,17 @@ class BtcPulseDetector:
         # Anchor prices to the same instrument observed after the event.
         reference = [l for l in ev.liqs if l.exchange == "binance" and l.symbol == "BTCUSDT"
                      and l.side == side]
-        levels = compute_price_cluster(reference, self.cluster_bin_usd)
-        if not reference:
-            ev.analysis["retest"] = {"status": "unavailable", "reason": "缺少 Binance BTCUSDT 同侧强平价位"}
+        if len(reference) < 2:
+            reason = "缺少 Binance BTCUSDT 同侧强平价位" if not reference else "同侧价位样本不足"
+            ev.analysis["retest"] = {"status": "unavailable", "reason": reason}
             return
+        levels = compute_price_cluster(reference, self.cluster_bin_usd)
         start = math.ceil(end_ts / 60) * 60
         ev.analysis["retest"] = {
             "status": "pending", "start_ts": start, "deadline_ts": start + minutes * 60,
             "side": side, "market": "Binance BTCUSDT", "rebound_bps": 5.0,
             "cluster_low": levels["cluster_low"], "cluster_high": levels["cluster_high"],
-            "extreme": levels["price_low"] if side == "LONG" else levels["price_high"],
+            "extreme": levels["cluster_low"] if side == "LONG" else levels["cluster_high"],
             "reference_close": ev.analysis.get("usdt_price_close"),
         }
 
@@ -2145,35 +2227,76 @@ class BtcPulseDetector:
             return
         del self._retests[event_id]
         log.info("BTC PULSE RETEST id=%s status=%s", event_id, result["status"])
-        if result["status"] in ("held", "invalidated") and now - result["result_ts"] <= 90:
+        deadline = result.get("deadline_ts")
+        timely = deadline is not None and now <= deadline + 90
+        if result["status"] == "insufficient" or (result["status"] in ("held", "invalidated") and timely):
             trigger_ts = (analysis.get("event_times") or {}).get("trigger_ts")
             self._notify(event_id, "retest", self.tg_close,
                          lambda: msg_event_retest(event_id, result, triggered_at=trigger_ts))
 
+    def _retest_gap_due(self, spec: dict, now: float) -> float | None:
+        """First minute that has been closed for 15 seconds and is still absent from memory."""
+        start = int(spec["start_ts"] // 60)
+        stop = int(spec["deadline_ts"] // 60)
+        for minute in range(start, stop):
+            if (minute + 1) * 60 + 15 > now:
+                return None
+            bar = self.state.klines.get_bar("USDT", minute)
+            if bar is None or not bar.closed:
+                return (minute + 1) * 60 + 15
+        return None
+
+    def _prepare_retest_recovery(self, event_id: str, now: float) -> dict | None:
+        """Load missing minutes. The caller finishes the retest on the event-loop thread."""
+        if event_id not in self._retests or self.collector is None:
+            return None
+        _, analysis = self._retests[event_id]
+        spec = analysis["retest"]
+        bars = self.collector.recover_retest_bars(self.db, spec)
+        result = evaluate_retest(spec, self.state, now, recovered=bars)
+        known = {bar.minute_idx for bar in bars}
+        missing = [minute * 60 for minute in range(int(spec["start_ts"] // 60), int(spec["deadline_ts"] // 60))
+                   if minute not in known and (minute + 1) * 60 <= now]
+        if result:
+            return {"result": result}
+        if now >= spec["deadline_ts"] + 15 * 60:
+            return {"result": {**spec, "status": "insufficient", "result_ts": now, "missing_minutes": missing}}
+        return {"missing": missing}
+
+    def _apply_retest_recovery(self, event_id: str, prepared: dict, now: float) -> None:
+        if event_id not in self._retests:
+            return
+        if prepared.get("result"):
+            self._finish_retest(event_id, prepared["result"], now)
+            return
+        _, analysis = self._retests[event_id]
+        spec = analysis["retest"]
+        missing = prepared.get("missing")
+        if missing is None or spec.get("missing_minutes") == missing:
+            return
+        updated = {**analysis, "retest": {**spec, "missing_minutes": missing}}
+        self.db.update_event_analysis(event_id, json.dumps(updated, ensure_ascii=False))
+        self._retests[event_id] = (self._retests[event_id][0], updated)
+
     async def recover_retest_loop(self) -> None:
-        retries = {}
+        retries: dict[str, tuple[float, float]] = {}
         while True:
             now = time.time()
-            retries = {k: v for k, v in retries.items() if k in self._retests}
+            retries = {key: value for key, value in retries.items() if key in self._retests}
             for event_id, (_, analysis) in list(self._retests.items()):
                 spec = analysis["retest"]
-                due, delay = retries.get(event_id, (spec["deadline_ts"] + 15, 30))
-                if now < due:
+                gap_due = self._retest_gap_due(spec, now)
+                if gap_due is None:
                     continue
-                retries[event_id] = (now + delay, min(1800, delay * 2))
+                give_up = spec["deadline_ts"] + 15 * 60
+                due, delay = retries.get(event_id, (gap_due, 30.0))
+                if now < due and now < give_up:
+                    continue
+                retries[event_id] = (now + delay, min(1800.0, delay * 2))
                 try:
-                    bars = await asyncio.to_thread(self.collector.recover_retest_bars, self.db, spec)
-                    result = evaluate_retest(spec, self.state, time.time(), recovered=bars)
-                    if result:
-                        self._finish_retest(event_id, result, time.time())
-                    elif event_id in self._retests:
-                        known = {b.minute_idx for b in bars}
-                        missing = [m * 60 for m in range(int(spec["start_ts"] // 60), int(spec["deadline_ts"] // 60))
-                                   if m not in known]
-                        if spec.get("missing_minutes") != missing:
-                            updated = {**analysis, "retest": {**spec, "missing_minutes": missing}}
-                            self.db.update_event_analysis(event_id, json.dumps(updated, ensure_ascii=False))
-                            self._retests[event_id] = (self._retests[event_id][0], updated)
+                    prepared = await asyncio.to_thread(self._prepare_retest_recovery, event_id, time.time())
+                    if prepared:
+                        self._apply_retest_recovery(event_id, prepared, time.time())
                 except Exception:
                     log.exception("retest backfill deferred for %s", event_id)
             await asyncio.sleep(5)

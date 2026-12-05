@@ -106,7 +106,7 @@ class TestUnitAndCoinMMath(unittest.TestCase):
             "k": {
                 "t": 1700000040000,
                 "o": "60000", "h": "60090", "l": "59980", "c": "60060",
-                "v": "15", "V": "10", "q": "900000", "Q": "600000",
+                "v": "15", "V": "10", "q": "900000", "Q": "600000", "x": True,
             },
         }
         store = col.KlineStore()
@@ -115,7 +115,9 @@ class TestUnitAndCoinMMath(unittest.TestCase):
             v2, sb2 = col.parse_kline_ws(sp_ws_2, forced_venue="SPOT")
         store.upsert(v1, sb1)
         store.upsert(v2, sb2)  # same minute_idx -> overwrite in place, not sum!
-        flow = store.window_flow(5, now_ts=1700000090.0)
+        forming = store.window_flow(5, now_ts=1700000090.0)
+        self.assertEqual(forming["spot_bars"], 0)
+        flow = store.window_flow(5, now_ts=1700000100.0)
         self.assertAlmostEqual(flow["spot_vol_usd"], 900_000.0)
         self.assertAlmostEqual(flow["spot_delta_usd"], 300_000.0)
 
@@ -204,6 +206,50 @@ class TestExhaustionAndClusters(unittest.TestCase):
         self.assertTrue(res_b["spot_dump_warning"])
         self.assertEqual(res_b["verdict"], "trend_danger")
 
+    def test_badge_follows_evidence_not_the_55_point_cliff(self) -> None:
+        now = 1_700_000_000.0
+        minute = int(now // 60)
+
+        def score(oi_end: float, spot_delta: float, *, side: str = "LONG", funding: float = 0.0,
+                  ls: float | None = None) -> dict:
+            state = col.MarketState()
+            state.record_oi_snapshot(now - 930, 100_000.0, None, None)
+            state.record_oi_snapshot(now, oi_end, None, None)
+            state.record_quotes(now, {"usdt_basis_pct": -0.08 if side == "LONG" else 0.08, "usdt_funding_pct": funding})
+            if ls is not None:
+                state.record_field("global_ls_usdt", ls, now, now)
+            for offset in range(4, 0, -1):
+                state.klines.upsert("SPOT", col.Bar1m(
+                    minute - offset, 60_000, 60_100, 59_900, 60_000, 4_000_000, 0, spot_delta / 4,
+                ))
+            event = {
+                "started_at": now - 20, "total_usd": 2_000_000.0, "long_usd": 1_900_000.0,
+                "short_usd": 100_000.0, "coinm_usd": 400_000.0, "active_seconds": 10,
+                "dominant_side": side,
+            }
+            return az.evaluate_exhaustion(event, state, self.cfg, now_ts=now)
+
+        dumped = score(99_000.0, -2_000_000.0, funding=-0.04, ls=0.7)
+        self.assertGreaterEqual(dumped["score"], 65.0)
+        self.assertEqual(dumped["verdict"], "trend_danger")
+        self.assertIn("可比 OI 下降", dumped["advice"])
+        self.assertNotIn("未达到增仓阈值", dumped["advice"])
+
+        tiny = score(99_990.0, 2_000_000.0, funding=-0.04, ls=0.7)
+        self.assertGreaterEqual(tiny["score"], 65.0)
+        self.assertEqual(tiny["verdict"], "neutral")
+        self.assertGreater(tiny["oi_change_pct"], -az.OI_FLUSH_PCT)
+
+        ordinary = score(100_000.0, 0.0, funding=-0.005)
+        self.assertEqual(ordinary["dims"]["crowding"], 0.0)
+        saturated = score(100_000.0, 0.0, funding=-0.04)
+        self.assertEqual(saturated["dims"]["crowding"], 8.0)
+        short_side = score(99_000.0, -2_000_000.0, side="SHORT", funding=0.04)
+        self.assertEqual(short_side["dims"]["crowding"], 8.0)
+        short_flat = score(99_000.0, -2_000_000.0, side="SHORT", funding=0.01, ls=0.65)
+        self.assertLess(short_flat["dims"]["crowding"], 6.0)
+        self.assertGreater(short_flat["dims"]["crowding"], 0.0)
+
     def test_magnet_bands_split_above_short_and_below_long(self) -> None:
         price = 60_000.0
         liqs = [
@@ -280,6 +326,7 @@ class TestExhaustionAndClusters(unittest.TestCase):
                 "spot_dump_warning": False,
                 "spot_delta_5m": 200_000.0,
                 "perp_delta_5m": -1_000_000.0,
+                "spot_bars_5m": 4,
             }
             fq1 = az.evaluate_flush_quality(open_snap, close_turned)
             self.assertEqual(fq1["tag"], "turned_flush")
@@ -302,9 +349,18 @@ class TestExhaustionAndClusters(unittest.TestCase):
                 "spot_dump_warning": False,
                 "spot_delta_5m": 500_000.0,
                 "perp_delta_5m": -2_000_000.0,
+                "spot_bars_5m": 4,
             }
             fq3 = az.evaluate_flush_quality({"oi_change_pct": -0.10, "trend_warning": False}, close_true)
             self.assertEqual(fq3["tag"], "true_flush")
+
+            close_contested = {
+                "dominant_side": "LONG", "oi_change_pct": -0.20, "trend_warning": False,
+                "spot_dump_warning": True, "spot_delta_5m": -2_000_000.0, "spot_bars_5m": 4,
+            }
+            fq4 = az.evaluate_flush_quality({"oi_change_pct": 0.20, "trend_warning": True}, close_contested)
+            self.assertEqual(fq4["tag"], "contested_flush")
+            self.assertIn("现货仍顺势", fq4["badge"])
         finally:
             db.close()
 
@@ -465,6 +521,7 @@ class TestEventEvidenceAndRetest(unittest.TestCase):
             try:
                 det = az.BtcPulseDetector(cfg, db, state, notifier=Notifier())
                 det.on_liq(col.Liq(t, t + 1, "BTCUSDT", "USDT", "LONG", 60_000, 30, 1_800_000))
+                det.on_liq(col.Liq(t, t + 1.2, "BTCUSDT", "USDT", "LONG", 60_010, 1, 60_000))
                 det.on_liq(col.Liq(t - 1, t + 2, "BTCUSDT", "USDT", "LONG", 59_950, 1, 59_950, "bybit"))
                 det.tick(t + 3)
                 ev = det.event
@@ -517,7 +574,7 @@ class TestEventEvidenceAndRetest(unittest.TestCase):
                 output = io.StringIO()
                 with mock.patch("sys.stdout", output):
                     bt._print_post_close_outcomes(db, {**saved["retest"], "reference_close": 60_000})
-                self.assertIn("突破事件极值 · 最大逆向波动 0.10%", output.getvalue())
+                self.assertIn("越过密集带远边 · 最大逆向波动 0.10%", output.getvalue())
                 self.assertIn("15m  样本 5/15", output.getvalue())
             finally:
                 db.close()
@@ -586,6 +643,72 @@ class TestEventEvidenceAndRetest(unittest.TestCase):
         self.assertEqual(az.evaluate_retest(spec, state, start + 180)["status"], "invalidated")
         state.klines.upsert("USDT", col.Bar1m(idx + 1, 60_000, 60_030, 59_980, 60_000, 0, 0, 0))
         self.assertEqual(az.evaluate_retest(spec, state, start + 120)["status"], "expired")
+
+    def test_close_oi_alignment_and_retest_band(self) -> None:
+        market = {
+            "exchange": "binance", "symbol": "BTCUSDT", "unit": "BTC",
+            "start_received_at": 10.0, "start_btc": 100.0, "end_received_at": 20.0,
+        }
+        opened = {"oi_change_pct": 0.2, "oi_evidence": {"markets": [{**market, "end_btc": 110.0}]}}
+        drifted = {"oi_evidence": {"markets": [{**market, "start_received_at": 11.0, "end_btc": 90.0}]},
+                   "oi_change_pct": -1.0, "dims": {"oi": 35, "flow_basis": 0, "liq_quality": 0, "crowding": 0}}
+        flush_open, updates = az._align_close_oi(opened, drifted)
+        self.assertEqual(updates["oi_basis"], "unaligned")
+        self.assertEqual(flush_open["oi_change_pct"], 0.2)
+        unaligned = az.evaluate_flush_quality(flush_open, {**drifted, **updates})
+        self.assertEqual(unaligned["tag"], "unaligned")
+        self.assertIn("合约样本不一致", unaligned["note"])
+        _, empty_basis = az._align_close_oi({"oi_evidence": {"markets": []}}, {"oi_evidence": {"markets": []}})
+        self.assertEqual(empty_basis["oi_basis"], "close_only")
+
+        matched = {"oi_evidence": {"markets": [{**market, "end_btc": 90.0}]}, "oi_change_pct": -5.0,
+                   "dominant_side": "LONG", "spot_dump_warning": False, "spot_flow_warning": False,
+                   "cb_dump_warning": False, "spot_bars_5m": 4, "spot_delta_5m": 100.0,
+                   "dims": {"oi": 0, "flow_basis": 0, "liq_quality": 0, "crowding": 0}}
+        flush_open, updates = az._align_close_oi(opened, matched)
+        self.assertEqual(updates["oi_basis"], "aligned")
+        self.assertAlmostEqual(flush_open["oi_change_pct"], 10.0)
+        self.assertAlmostEqual(updates["oi_change_pct"], -10.0)
+        matched.update(updates)
+        az._apply_aligned_oi_score(matched, _make_cfg(":memory:"))
+        self.assertEqual(matched["oi_change_pct"], updates["oi_change_pct"])
+
+        t = 1_700_000_040.0
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(str(Path(tmp) / "band.db"))
+            cfg["schedule"]["sleep_window"] = "off"
+            db = db_mod.Database(cfg["storage"]["path"])
+            state = col.MarketState()
+            messages = []
+            try:
+                det = az.BtcPulseDetector(cfg, db, state, notifier=mock.Mock(send=messages.append),
+                                          collector=col.MarketCollector(cfg, state))
+                det.on_liq(col.Liq(t, t, "BTCUSDT", "USDT", "LONG", 60_000, 30, 1_800_000))
+                det.tick(t)
+                lone = det.event
+                det.tick(t + 90)
+                self.assertEqual(lone.analysis["retest"], {"status": "unavailable", "reason": "同侧价位样本不足"})
+                self.assertIn("同侧价位样本不足", tg._plain(messages[-1]))
+
+                det.on_liq(col.Liq(t + 200, t + 200, "BTCUSDT", "USDT", "LONG", 60_000, 30, 1_800_000))
+                det.on_liq(col.Liq(t + 201, t + 201, "BTCUSDT", "USDT", "LONG", 59_000, 1, 10_000))
+                det.tick(t + 202)
+                event = det.event
+                det.tick(t + 290)
+                band = event.analysis["retest"]
+                self.assertEqual(band["status"], "pending")
+                self.assertEqual(band["extreme"], band["cluster_low"])
+                self.assertGreater(band["extreme"], 59_000)
+                self.assertIsNone(det._retest_gap_due(band, band["start_ts"] + 30))
+                self.assertEqual(det._retest_gap_due(band, band["start_ts"] + 75), band["start_ts"] + 75)
+                with mock.patch.object(det.collector.fapi, "get", return_value=[]):
+                    prepared = det._prepare_retest_recovery(event.id, band["deadline_ts"] + 15 * 60 + 1)
+                    det._apply_retest_recovery(event.id, prepared, band["deadline_ts"] + 15 * 60 + 1)
+                saved = json.loads(db.find_events(event.id)[0]["analysis_json"])["retest"]
+                self.assertEqual(saved["status"], "insufficient")
+                self.assertIn("分钟行情缺样，无法判定", tg._plain(messages[-1]))
+            finally:
+                db.close()
 
 
 class TestMarketDataQuality(unittest.TestCase):
@@ -1160,6 +1283,7 @@ class TestServiceReliability(unittest.IsolatedAsyncioTestCase):
     async def test_expired_gap_survives_restart_and_backfill_finishes_once(self):
         now = 1700000040
         self.det.on_liq(col.Liq(now, now, "BTCUSDT", "USDT", "LONG", 60000, 30, 1800000))
+        self.det.on_liq(col.Liq(now + 1, now + 1, "BTCUSDT", "USDT", "LONG", 60010, 1, 60000))
         self.det.tick(now)
         event_id = self.det.event.id
         self.det.tick(now + 90)
@@ -1468,6 +1592,7 @@ class TestTelegramCommandsAndHygiene(unittest.TestCase):
         self.assertIn("收口复测: 关闭", command("/status"))
         self.assertIn("15m", command("/set retest 15"))
         det.on_liq(col.Liq(now, now, "BTCUSDT", "USDT", "LONG", 60_000, 30, 1_800_000))
+        det.on_liq(col.Liq(now + 1, now + 1, "BTCUSDT", "USDT", "LONG", 60_010, 1, 60_000))
         det.tick(now)
         ev = det.event
         self.assertIsNotNone(ev)
@@ -1924,8 +2049,15 @@ class TestMultiExchangeAndSafetyNet(unittest.TestCase):
                     st.global_ls_usdt = 0.90
                 st.record_cb_premium(now, 60_050.0, 60_000.0)
                 m = int(now // 60)
-                st.klines.upsert("SPOT", col.Bar1m(m, 60_000, 60_100, 59_950, 60_000, 2_000_000, 1_300_000, 600_000))
-                st.klines.upsert("USDT", col.Bar1m(m, 59_950, 60_050, 59_900, 59_950, 4_000_000, 1_500_000, -1_000_000))
+                for offset in range(4, 0, -1):
+                    st.klines.upsert("SPOT", col.Bar1m(
+                        m - offset, 60_000, 60_100, 59_950, 60_000, 2_000_000, 1_300_000, 600_000,
+                        received_at=now - 1,
+                    ))
+                st.klines.upsert("USDT", col.Bar1m(
+                    m - 1, 59_950, 60_050, 59_900, 59_950, 4_000_000, 1_500_000, -1_000_000,
+                    received_at=now - 1,
+                ))
 
                 for liq in (
                     col.Liq(t0 + 1, t0 + 1, "BTCUSDT", "USDT", "LONG", 60_000, 10.0, 600_000, exchange="binance"),

@@ -1103,7 +1103,7 @@ def _print_post_close_outcomes(db: Database, retest: dict) -> None:
             adverse_label = f"{adverse:.2f}%"
         else:
             adverse_label = "缺收口参考价"
-        print(f"   {minutes:2}m  {'突破事件极值' if broke else '守住事件极值'} · 最大逆向波动 {adverse_label}")
+        print(f"   {minutes:2}m  {'越过密集带远边' if broke else '守住密集带远边'} · 最大逆向波动 {adverse_label}")
 
 
 def cmd_test_telegram(cfg: dict) -> int:

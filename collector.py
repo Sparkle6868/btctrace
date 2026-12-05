@@ -379,15 +379,20 @@ class KlineStore:
     def window_flow(self, minutes: int, now_ts: float | None = None) -> dict:
         now = time.time() if now_ts is None else now_ts
         start_ts = now - max(1.0, float(minutes)) * 60.0
-        max_idx = int(now // 60)
+
+        def select(venue: str) -> list[Bar1m]:
+            chosen = []
+            for bar in self.bars.get(venue, {}).values():
+                start = bar.minute_idx * 60
+                if (not bar.closed or start < start_ts or start + 60 > now
+                        or (bar.received_at is not None and bar.received_at > now)):
+                    continue
+                chosen.append(bar)
+            chosen.sort(key=lambda item: item.minute_idx)
+            return chosen
 
         with self._lock:
-            spot_bars, usdt_bars, usdc_bars, coinm_bars = (
-                [b for idx in range(int(start_ts // 60), max_idx + 1)
-                 if (b := self.bars[venue].get(idx)) is not None
-                 and (b.received_at is None or b.received_at <= now)]
-                for venue in ("SPOT", "USDT", "USDC", "COINM")
-            )
+            spot_bars, usdt_bars, usdc_bars, coinm_bars = (select(venue) for venue in ("SPOT", "USDT", "USDC", "COINM"))
 
         spot_vol = sum(b.vol_usd for b in spot_bars)
         spot_delta = sum(b.delta_usd for b in spot_bars)
@@ -1693,8 +1698,11 @@ class MarketCollector:
 
     def recover_retest_bars(self, db: Database, spec: dict) -> list[Bar1m]:
         """Recover closed BTCUSDT bars inside one original retest interval."""
-        start, end = int(spec["start_ts"]), int(spec["deadline_ts"])
-        if end > time.time() or not 0 < end - start <= 3600:
+        start, deadline = int(spec["start_ts"]), int(spec["deadline_ts"])
+        if not 0 < deadline - start <= 3600:
+            return []
+        end = min(deadline, int(time.time() // 60) * 60)
+        if end <= start:
             return []
         bars = {}
         for row in db.get_metrics_range(start, end - 60):

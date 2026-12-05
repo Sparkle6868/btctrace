@@ -715,7 +715,7 @@ def _event_analysis_lines(ev: Event, *, opening: bool) -> list[str]:
     a = ev.analysis or {}
     lines = []
     if a.get("score") is not None:
-        score = f"衰竭评分 {a['score']:.0f}/100"
+        score = f"衰竭评分 {a['score']:.1f}/100"
         lines.append(f"*{md(a.get('badge') or '强平衰竭')}* · {md(score)}")
         if a.get("resonance_tag"):
             lines[-1] += " · " + md(a["resonance_tag"])
@@ -817,14 +817,16 @@ def msg_event_close(ev: Event, status: str, *, tz_offset_hours: float = 8.0) -> 
         lines.extend(["", "🧪 出清评估：*" + md(quality["badge"]) + "*"])
         start_oi = quality.get("open_oi_change_pct")
         end_oi = quality.get("close_oi_change_pct")
-        if start_oi is not None and end_oi is not None:
+        if quality.get("oi_basis") == "unaligned":
+            lines.append(md(quality.get("note") or "开仓与收口的合约样本不一致"))
+        elif start_oi is not None and end_oi is not None:
             lines.append(md(f"📊 持仓较事件前基准：触发 {start_oi:+.2f}% → 收口 {end_oi:+.2f}%"))
         elif quality.get("note"):
             lines.append(md(quality["note"]))
     retest = ev.analysis.get("retest") or {}
     if retest.get("status") == "pending" and retest.get("deadline_ts") is not None:
         lines.append(md(f"🔎 价带复测：计划观察至 {_bj_time(retest['deadline_ts'])}（北京时间 UTC+8）"))
-        lines.append("若及时确认守住、受阻或越过极值，按设置通知。")
+        lines.append("若及时确认守住、受阻或越过密集带远边，按设置通知。")
     else:
         lines.append(md("🔎 " + (event_retest_label(retest) if retest else "本次未安排复测")))
     lines.extend(["", _event_id(ev.id)])
